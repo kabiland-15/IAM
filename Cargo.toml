@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/iam-core", "crates/iam-client", "crates/iam-server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs"] }
+axum = { version = "0.8", features = ["macros"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "mysql", "migrate", "chrono", "json", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+async-trait = "0.1"
+tracing = "0.1"
+# Crypto and encoding: vetted crates only. Nothing here is hand-rolled.
+argon2 = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2"
+base64 = "0.22"
+aes-gcm = "0.10"
+jsonwebtoken = "9"
+ring = "0.17"
+unicode-normalization = "0.1"
+idna = "1"
+regex = "1"
+tempfile = "3"
+iam-core = { path = "crates/iam-core" }
+iam-client = { path = "crates/iam-client" }
+# The logging framework lives in its own repository, next to this one (same as the chess platform).
+logbook = { path = "../logbook" }

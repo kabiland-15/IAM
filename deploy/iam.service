@@ -1,0 +1,33 @@
+# /etc/systemd/system/iam.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now iam
+# Written for a Linux machine with systemd. It has not been run on the machine this project was built on (a Mac).
+[Unit]
+Description=IAM service (sign-in, SSO, tokens, authorization)
+After=network-online.target mysql.service
+Wants=network-online.target
+
+[Service]
+User=iam
+Group=iam
+EnvironmentFile=/etc/iam/iam.env
+ExecStart=/opt/iam/iam-server
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+LimitNOFILE=65536
+
+# It needs nothing but its own log folder and the network.
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/log/iam
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

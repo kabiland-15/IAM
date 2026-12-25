@@ -1,0 +1,20 @@
+[package]
+name = "iam-core"
+description = "Framework-free building blocks of the IAM service: e-mail normalisation, one-time tokens, password policy, envelope encryption, clock."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+unicode-normalization.workspace = true
+idna.workspace = true
+base64.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+subtle.workspace = true
+rand.workspace = true
+aes-gcm.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true

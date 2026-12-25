@@ -1,0 +1,7 @@
+target/
+logs/
+.env.local
+*.iml
+.idea/
+.DS_Store
+.iam-dev-keys

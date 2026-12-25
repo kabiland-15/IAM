@@ -1,0 +1,16 @@
+# /etc/systemd/system/iam-partitions.service: keeps the audit tables' monthly partitions ahead of the calendar and drops months past
+# retention. It needs the OWNER account (ALTER), so it has its own environment file with the iam_migrate URL (chmod 600, root only):
+#   /etc/iam/iam-owner.env   ->   IAM_DATABASE_URL=mysql://iam_migrate:...@127.0.0.1:3306/iam   (and IAM_ISSUER / IAM_KEK / IAM_HMAC_KEY as in iam.env)
+[Unit]
+Description=IAM audit partition maintenance
+After=mysql.service
+
+[Service]
+Type=oneshot
+User=iam
+EnvironmentFile=/etc/iam/iam-owner.env
+ExecStart=/opt/iam/iam-server partitions
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

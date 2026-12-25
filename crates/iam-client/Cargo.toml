@@ -1,0 +1,31 @@
+[package]
+name = "iam-client"
+description = "What an application needs to accept tokens from the IAM service. Speaks only the documented HTTP and JWT contract; depends on no IAM internals."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+jsonwebtoken = "9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time", "rt"] }
+thiserror = "2"
+tracing = "0.1"
+base64 = "0.22"
+
+# Only for `test-support`: a fake IAM service for tests (here and in applications that use this crate).
+axum = { version = "0.8", optional = true }
+ring = { version = "0.17", optional = true }
+
+[features]
+# `iam_client::testing`: an in-process fake IAM service (JWKS, introspection, authorization calls) that signs real ES256
+# tokens. For tests only; nothing in the normal build depends on it.
+test-support = ["dep:axum", "dep:ring", "tokio/net"]
+
+[dev-dependencies]
+# The crate's own tests use its fake IAM service.
+iam-client = { path = ".", features = ["test-support"] }
+tokio = { version = "1", features = ["full", "test-util"] }
