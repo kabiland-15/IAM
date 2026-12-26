@@ -89,7 +89,8 @@ impl Authz {
         sqlx::query_as("SELECT u.id, u.status, u.authz_version, p.display_name FROM iam_users u LEFT JOIN iam_user_profiles p ON p.user_id = u.id WHERE u.subject = ?").bind(subject).fetch_optional(&self.platform.pool).await
     }
 
-    /// May this person use this application at all (in this tenant)? `require_assignment = false` means everyone ACTIVE may.
+    /// May this person use this application at all (in this tenant)? A BLOCKED person never may; otherwise
+    /// `require_assignment = false` means everyone ACTIVE may, and `true` means only those granted access.
     pub async fn has_app_access(
         &self,
         user_id: u64,
@@ -97,12 +98,14 @@ impl Authz {
         tenant_id: u64,
         require_assignment: bool,
     ) -> Result<bool, sqlx::Error> {
-        if !require_assignment {
-            return Ok(true);
-        }
         let now = self.platform.clock.now().naive_utc();
-        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM iam_user_app_access WHERE user_id = ? AND application_id = ? AND tenant_id = ? AND status = 'ACTIVE' AND (expires_at IS NULL OR expires_at > ?)").bind(user_id).bind(application_id).bind(tenant_id).bind(now).fetch_one(&self.platform.pool).await?;
-        Ok(n > 0)
+        let row: Option<(String, bool)> = sqlx::query_as("SELECT status, expires_at IS NULL OR expires_at > ? FROM iam_user_app_access WHERE user_id = ? AND application_id = ? AND tenant_id = ?").bind(now).bind(user_id).bind(application_id).bind(tenant_id).fetch_optional(&self.platform.pool).await?;
+        Ok(match row {
+            Some((status, _)) if status == "BLOCKED" => false,
+            _ if !require_assignment => true,
+            Some((status, current)) => status == "ACTIVE" && current,
+            None => false,
+        })
     }
 
     async fn app(&self, app_key: &str) -> Result<Option<(u64, bool, u64)>, sqlx::Error> {
@@ -477,12 +480,7 @@ impl Authz {
         let now = self.platform.clock.now().naive_utc();
         let mut tx = self.platform.pool.begin().await?;
         let hit = sqlx::query("UPDATE iam_user_app_access SET status = 'REVOKED', revoked_at = ?, revoke_reason = ? WHERE user_id = ? AND application_id = ? AND tenant_id = ? AND status = 'ACTIVE'").bind(now).bind(reason.chars().take(250).collect::<String>()).bind(user.id).bind(app).bind(tenant_id).execute(&mut *tx).await?.rows_affected();
-        sqlx::query("UPDATE iam_refresh_tokens rt JOIN iam_oauth_clients c ON c.id = rt.client_pk SET rt.status = 'REVOKED', rt.revoked_at = ?, rt.revoke_reason = 'APP_ACCESS_REVOKED' WHERE rt.user_id = ? AND c.application_id = ? AND rt.status = 'ACTIVE'").bind(now).bind(user.id).bind(app).execute(&mut *tx).await?;
-        sqlx::query("UPDATE iam_oauth_authorizations a JOIN iam_oauth_clients c ON c.id = a.client_pk SET a.access_token_invalidated = 1 WHERE a.user_id = ? AND c.application_id = ?").bind(user.id).bind(app).execute(&mut *tx).await?;
-        sqlx::query("UPDATE iam_users SET authz_version = authz_version + 1 WHERE id = ?")
-            .bind(user.id)
-            .execute(&mut *tx)
-            .await?;
+        cut_off(&mut tx, user.id, app, now).await?;
         self.platform
             .audit
             .audit(
@@ -501,4 +499,105 @@ impl Authz {
         tx.commit().await?;
         Ok(hit > 0)
     }
+
+    /// Shuts a person out of one application, even an open one. Their tokens for it stop at once.
+    pub async fn block_access(
+        &self,
+        actor: Option<&str>,
+        who: &str,
+        app_key: &str,
+        tenant_id: u64,
+    ) -> Result<(), AuthzError> {
+        let user = self.find_user(who).await?;
+        let app = self.app_id(app_key).await?;
+        let now = self.platform.clock.now().naive_utc();
+        let mut tx = self.platform.pool.begin().await?;
+        sqlx::query("INSERT INTO iam_user_app_access (user_id, application_id, tenant_id, status, granted_at, revoked_at) VALUES (?,?,?,'BLOCKED',?,?) ON DUPLICATE KEY UPDATE status = 'BLOCKED', revoked_at = VALUES(revoked_at), revoke_reason = NULL").bind(user.id).bind(app).bind(tenant_id).bind(now).bind(now).execute(&mut *tx).await?;
+        cut_off(&mut tx, user.id, app, now).await?;
+        self.platform
+            .audit
+            .audit(
+                &mut *tx,
+                access_entry("user.access.block", actor, who, app_key),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Forgets any grant or block: an open application lets the person in again, a restricted one does not.
+    pub async fn reset_access(
+        &self,
+        actor: Option<&str>,
+        who: &str,
+        app_key: &str,
+        tenant_id: u64,
+    ) -> Result<(), AuthzError> {
+        let user = self.find_user(who).await?;
+        let app = self.app_id(app_key).await?;
+        let now = self.platform.clock.now().naive_utc();
+        let mut tx = self.platform.pool.begin().await?;
+        sqlx::query("DELETE FROM iam_user_app_access WHERE user_id = ? AND application_id = ? AND tenant_id = ?").bind(user.id).bind(app).bind(tenant_id).execute(&mut *tx).await?;
+        let restricted: bool =
+            sqlx::query_scalar("SELECT require_user_assignment FROM iam_applications WHERE id = ?")
+                .bind(app)
+                .fetch_one(&mut *tx)
+                .await?;
+        if restricted {
+            cut_off(&mut tx, user.id, app, now).await?;
+        } else {
+            sqlx::query("UPDATE iam_users SET authz_version = authz_version + 1 WHERE id = ?")
+                .bind(user.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        self.platform
+            .audit
+            .audit(
+                &mut *tx,
+                access_entry("user.access.reset", actor, who, app_key),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// What has been set for one person, per application key: ACTIVE, REVOKED or BLOCKED. Applications without a row are absent.
+    pub async fn access_settings(
+        &self,
+        who: &str,
+        tenant_id: u64,
+    ) -> Result<std::collections::BTreeMap<String, String>, AuthzError> {
+        let user = self.find_user(who).await?;
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT a.app_key, x.status FROM iam_user_app_access x JOIN iam_applications a ON a.id = x.application_id WHERE x.user_id = ? AND x.tenant_id = ?").bind(user.id).bind(tenant_id).fetch_all(&self.platform.pool).await?;
+        Ok(rows.into_iter().collect())
+    }
+}
+
+/// Ends one application's refresh tokens and authorizations for a person and marks their permissions as changed.
+async fn cut_off(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    user_id: u64,
+    app_id: u64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE iam_refresh_tokens rt JOIN iam_oauth_clients c ON c.id = rt.client_pk SET rt.status = 'REVOKED', rt.revoked_at = ?, rt.revoke_reason = 'APP_ACCESS_REVOKED' WHERE rt.user_id = ? AND c.application_id = ? AND rt.status = 'ACTIVE'").bind(now).bind(user_id).bind(app_id).execute(&mut **tx).await?;
+    sqlx::query("UPDATE iam_oauth_authorizations a JOIN iam_oauth_clients c ON c.id = a.client_pk SET a.access_token_invalidated = 1 WHERE a.user_id = ? AND c.application_id = ?").bind(user_id).bind(app_id).execute(&mut **tx).await?;
+    sqlx::query("UPDATE iam_users SET authz_version = authz_version + 1 WHERE id = ?")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+fn access_entry(action: &'static str, actor: Option<&str>, who: &str, app_key: &str) -> AuditEntry {
+    AuditEntry::new(
+        action,
+        Outcome::Success,
+        actor
+            .map(|a| Actor::User(a.into()))
+            .unwrap_or(Actor::System),
+    )
+    .target("user", who)
+    .details(serde_json::json!({"app": app_key}))
 }

@@ -83,7 +83,8 @@ pub const HELP: &str = "\
 iam-server                                  run the service
 iam-server migrate                          create or update the database tables (use the owner account)
 iam-server keys list | rotate | promote | revoke --kid K --reason R
-iam-server app register --key K --name N [--audience A] [--open]      (--open: everyone may use it, no per-person access)
+iam-server app register --key K --name N [--audience A] [--restricted]   (by default every signed-in person may use it)
+iam-server app access --app K --open|--restricted    (--restricted: only people given `access grant`)
 iam-server app scope --app K --name S [--description D]
 iam-server client register --app K --id ID --name N --type public|confidential --redirect URI [--redirect URI]
         [--post-logout URI] --scope S [--scope S] [--access-ttl SECONDS] [--refresh-ttl SECONDS] [--client-credentials]
@@ -92,7 +93,7 @@ iam-server client secret --id ID            make a secret for a confidential cli
 iam-server client enable|disable --id ID
 iam-server user create --email E --name \"Given Family\" --password-stdin
 iam-server user list | suspend --email E --reason R | reactivate --email E
-iam-server access grant|revoke --user E --app K
+iam-server access grant|revoke|block|reset --user E --app K   (block: shut out even of an open application)
 iam-server role create --app K --key ROLE --name N
 iam-server permission create --app K --key PERMISSION
 iam-server role map --app K --role ROLE --permission PERMISSION
@@ -151,13 +152,33 @@ impl Cli {
                         key,
                         a.need("name")?,
                         a.one("audience").unwrap_or(key),
-                        !a.switch("open"),
+                        a.switch("restricted"),
                     )
                     .await
                     .map_err(s)?;
                 Ok(format!(
                     "Application {key} registered (audience {}).",
                     a.one("audience").unwrap_or(key)
+                ))
+            }
+            ["app", "access"] => {
+                let app = a.need("app")?;
+                let restricted = match (a.switch("open"), a.switch("restricted")) {
+                    (true, false) => false,
+                    (false, true) => true,
+                    _ => return Err("say --open or --restricted".into()),
+                };
+                self.registry
+                    .set_restricted(app, restricted)
+                    .await
+                    .map_err(s)?;
+                Ok(format!(
+                    "Application {app} is now {}.",
+                    if restricted {
+                        "only for people given access"
+                    } else {
+                        "open to every signed-in person"
+                    }
                 ))
             }
             ["app", "scope"] => {
@@ -275,6 +296,28 @@ impl Cli {
                 } else {
                     "They had no access.".into()
                 })
+            }
+            ["access", "block"] => {
+                self.authz
+                    .block_access(None, a.need("user")?, a.need("app")?, 1)
+                    .await
+                    .map_err(s)?;
+                Ok(format!(
+                    "{} is blocked from {}; their tokens for it stop at once.",
+                    a.need("user")?,
+                    a.need("app")?
+                ))
+            }
+            ["access", "reset"] => {
+                self.authz
+                    .reset_access(None, a.need("user")?, a.need("app")?, 1)
+                    .await
+                    .map_err(s)?;
+                Ok(format!(
+                    "{} has the default access to {} again.",
+                    a.need("user")?,
+                    a.need("app")?
+                ))
             }
             ["role", "create"] => {
                 self.authz
@@ -611,7 +654,7 @@ impl Cli {
                 .map_err(s)?;
         if app_exists.is_none() {
             self.registry
-                .register_application("chess", "Chess", "chess", true)
+                .register_application("chess", "Chess", "chess", false)
                 .await
                 .map_err(s)?;
             out.push("registered application chess".to_string());
@@ -726,7 +769,7 @@ impl Cli {
         out.push(format!("  {secret_line}"));
         out.push(String::new());
         out.push(
-            "Then let people play:  iam-server access grant --user someone@example.com --app chess"
+            "Everyone who signs in may play. To limit it: iam-server app access --app chess --restricted, then access grant."
                 .into(),
         );
         Ok(out.join("\n"))

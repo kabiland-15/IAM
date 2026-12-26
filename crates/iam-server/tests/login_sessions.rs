@@ -39,7 +39,7 @@ async fn every_way_of_failing_looks_the_same() {
         ("ada@example.com", "wrong wrong wrong wrong"),
         ("nobody@example.com", PASSWORD),
         ("susp@example.com", PASSWORD),
-        ("pend@example.com", PASSWORD),
+        ("pend@example.com", "wrong wrong wrong wrong"),
         ("social@example.com", PASSWORD),
         ("not an address", PASSWORD),
         ("", ""),
@@ -53,6 +53,13 @@ async fn every_way_of_failing_looks_the_same() {
             "{email:?}"
         );
     }
+    // only the right password tells an unconfirmed account apart, so that the person can be sent a code
+    assert!(matches!(
+        w.login
+            .authenticate(attempt("pend@example.com", PASSWORD, "198.51.100.1"))
+            .await,
+        Err(LoginError::Unverified { .. })
+    ));
     assert!(
         w.login
             .authenticate(attempt("ADA@Example.com", PASSWORD, "198.51.100.1"))

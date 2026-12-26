@@ -242,9 +242,12 @@ async fn creating_a_user_reads_the_password_from_stdin_applies_the_policy_and_le
 async fn administration_commands_work_and_explain_their_refusals() {
     let Some((_u, w)) = fresh().await else { return };
     let c = cli(&w, Some("correct horse battery staple"));
-    run(&c, "app register --key inventory --name Inventory")
-        .await
-        .unwrap();
+    run(
+        &c,
+        "app register --key inventory --name Inventory --restricted",
+    )
+    .await
+    .unwrap();
     assert!(
         run(&c, "app register --key inventory --name Again")
             .await

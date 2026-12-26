@@ -345,6 +345,7 @@ async fn every_form_post_needs_the_csrf_value_and_a_matching_origin() {
         "/forgot-password",
         "/reset-password",
         "/verify-email",
+        "/verify-email/resend",
         "/logout",
         "/account/sign-out-everywhere",
         "/connect/logout",
@@ -864,77 +865,72 @@ async fn registration_verification_and_password_reset_work_through_the_pages_and
     assert_eq!(first.status, 200);
     w.add_player("ada@example.com", "Ada Lovelace").await;
     let existing = register(&mut b, &csrf, "ada@example.com").await;
+    let challenge = hidden_value(&first.body, "challenge").unwrap();
     assert_eq!(
-        first.body, existing.body,
+        first.body.replace(&challenge, ""),
+        existing
+            .body
+            .replace(&hidden_value(&existing.body, "challenge").unwrap(), ""),
         "a new and an existing address get the identical page"
     );
     site.accounts.outbox().dispatch_due().await.unwrap();
     let mail = site.mailer.to(email).pop().expect("a verification mail");
-    assert!(
-        mail.text
-            .contains("https://iam.test.example/verify-email?token="),
-        "links come from the configured address"
-    );
     assert_eq!(
         site.mailer.to("ada@example.com").pop().unwrap().subject,
         "You already have an account"
     );
-    let token = mail
-        .text
-        .split("token=")
-        .nth(1)
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_string();
+    let code = mail.text.split("code is: ").nth(1).unwrap()[..6].to_string();
+    let other_code = format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000);
+    let submit = |code: String, csrf: String| {
+        [
+            ("challenge", challenge.clone()),
+            ("code", code),
+            ("csrf", csrf),
+            ("return", "/account".to_string()),
+        ]
+    };
+    let form = submit(other_code, csrf.clone());
+    let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let bad = b.post_form("/verify-email", &form, &[]).await;
+    assert_eq!(bad.status, 400);
 
-    // the verification page asks for the password chosen at registration; the wrong one does not activate
-    let page = b.get(&format!("/verify-email?token={token}")).await;
-    assert_eq!(hidden_value(&page.body, "token").unwrap(), token);
-    let csrf = hidden_value(&page.body, "csrf").unwrap();
-    let bad = b
+    // signing in with the right password while unconfirmed leads to a code page, not into the account
+    let mut elsewhere = Browser::new(&site);
+    let their_csrf = elsewhere.csrf_from("/login").await;
+    let r = elsewhere
         .post_form(
-            "/verify-email",
+            "/login",
             &[
-                ("token", &token),
-                ("password", "not the password at all"),
-                ("csrf", &csrf),
+                ("email", email),
+                ("password", PASSWORD),
+                ("csrf", &their_csrf),
             ],
             &[],
         )
         .await;
-    assert_eq!(bad.status, 400);
-    assert!(
-        b.post_form(
-            "/login",
-            &[("email", email), ("password", PASSWORD), ("csrf", &csrf)],
-            &[]
-        )
-        .await
-        .status
-            == 401,
-        "not active yet"
-    );
-    let good = b
+    assert_eq!(r.status, 200);
+    assert!(!elsewhere.jar.contains_key(HTTPS_SESSION));
+    site.accounts.outbox().dispatch_due().await.unwrap();
+    let newer = site.mailer.to(email).pop().unwrap();
+    let challenge = hidden_value(&r.body, "challenge").unwrap();
+    let code = newer.text.split("code is: ").nth(1).unwrap()[..6].to_string();
+
+    // the right code confirms the address AND signs this browser in
+    let good = elsewhere
         .post_form(
             "/verify-email",
-            &[("token", &token), ("password", PASSWORD), ("csrf", &csrf)],
+            &[
+                ("challenge", &challenge),
+                ("code", &code),
+                ("csrf", &their_csrf),
+                ("return", "/account"),
+            ],
             &[],
         )
         .await;
-    assert_eq!(good.status, 200);
-    assert!(good.body.contains("active"));
-    assert_eq!(
-        b.post_form(
-            "/login",
-            &[("email", email), ("password", PASSWORD), ("csrf", &csrf)],
-            &[]
-        )
-        .await
-        .status,
-        303
-    );
+    assert_eq!(good.status, 303, "{}", good.body);
+    assert_eq!(good.location(), "/account");
+    assert!(elsewhere.jar.contains_key(HTTPS_SESSION));
 
     // forgot password: identical for known and unknown, and the link resets it and ends every sign-in
     let mut other = Browser::new(&site);
@@ -1042,7 +1038,18 @@ async fn mailed_links_ignore_the_host_header() {
     assert_eq!(r.status, 200);
     site.accounts.outbox().dispatch_due().await.unwrap();
     let mail = site.mailer.to("host@example.com").pop().unwrap();
-    assert!(mail.text.contains("https://iam.test.example/") && !mail.text.contains("evil.example"));
+    assert!(!mail.text.contains("evil.example"));
+    w.add_player("ada@example.com", "Ada Lovelace").await;
+    let csrf = b.csrf_from("/forgot-password").await;
+    b.post_form(
+        "/forgot-password",
+        &[("email", "ada@example.com"), ("csrf", &csrf)],
+        &[("host", "evil.example")],
+    )
+    .await;
+    site.accounts.outbox().dispatch_due().await.unwrap();
+    let link = site.mailer.to("ada@example.com").pop().unwrap();
+    assert!(link.text.contains("https://iam.test.example/") && !link.text.contains("evil.example"));
 }
 
 #[tokio::test]

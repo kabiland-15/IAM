@@ -36,6 +36,45 @@ pub struct OutboxSettings {
     pub poll_interval: Duration,
 }
 
+/// An external OpenID Connect provider people may sign in with. Another one is another constructor here plus a row in
+/// `iam_identity_providers`; the pages, the checks and the account rules are shared.
+#[derive(Clone)]
+pub struct OidcProvider {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub client_id: String,
+    pub client_secret: String,
+    pub authorization_url: String,
+    pub token_url: String,
+    pub jwks_url: String,
+    pub issuers: Vec<String>,
+}
+
+impl std::fmt::Debug for OidcProvider {
+    /// Never prints the secret.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OidcProvider[{}]", self.key)
+    }
+}
+
+impl OidcProvider {
+    pub fn google(client_id: String, client_secret: String) -> OidcProvider {
+        OidcProvider {
+            key: "google",
+            name: "Google",
+            client_id,
+            client_secret,
+            authorization_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+            token_url: "https://oauth2.googleapis.com/token".into(),
+            jwks_url: "https://www.googleapis.com/oauth2/v3/certs".into(),
+            issuers: vec![
+                "https://accounts.google.com".into(),
+                "accounts.google.com".into(),
+            ],
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind_address: String,
@@ -51,6 +90,10 @@ pub struct Config {
     pub partition_job: bool,
     pub retention_events_months: i64,
     pub retention_audit_months: i64,
+    /// The external sign-ins that are switched on: those whose credentials are set.
+    pub providers: Vec<OidcProvider>,
+    /// Who may use `/admin`: a JSON list of `{"email", "name"}`. No file, nobody.
+    pub admin_users_file: PathBuf,
     pub kek_b64: Option<String>,
     pub kek_id: String,
     pub hmac_key_b64: Option<String>,
@@ -139,6 +182,22 @@ impl Config {
             partition_job: flag(env, "IAM_PARTITION_JOB", true)?,
             retention_events_months: parse(env, "IAM_RETENTION_EVENTS_MONTHS", 13)?,
             retention_audit_months: parse(env, "IAM_RETENTION_AUDIT_MONTHS", 84)?,
+            providers: match (
+                get(env, "IAM_GOOGLE_CLIENT_ID"),
+                get(env, "IAM_GOOGLE_CLIENT_SECRET"),
+            ) {
+                (Some(id), Some(secret)) => vec![OidcProvider::google(id, secret)],
+                (None, None) => Vec::new(),
+                _ => {
+                    return Err(
+                        "IAM_GOOGLE_CLIENT_ID and IAM_GOOGLE_CLIENT_SECRET go together: set both or neither."
+                            .into(),
+                    );
+                }
+            },
+            admin_users_file: get(env, "IAM_ADMIN_USERS_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("admin-users.json")),
             kek_b64: get(env, "IAM_KEK"),
             kek_id: get(env, "IAM_KEK_ID").unwrap_or_else(|| "kek-1".into()),
             hmac_key_b64: get(env, "IAM_HMAC_KEY"),
@@ -152,7 +211,7 @@ impl Config {
             mail_log_file: get(env, "IAM_MAIL_LOG_FILE")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("logs/iam-mail-dev.log")),
-            verification_ttl: chrono_secs(env, "IAM_VERIFICATION_TTL_SECONDS", 24 * 3600)?,
+            verification_ttl: chrono_secs(env, "IAM_VERIFICATION_TTL_SECONDS", 10 * 60)?,
             reset_ttl: chrono_secs(env, "IAM_RESET_TTL_SECONDS", 30 * 60)?,
             invite_ttl: chrono_secs(env, "IAM_INVITE_TTL_SECONDS", 72 * 3600)?,
             password_history_size: parse(env, "IAM_PASSWORD_HISTORY", 5)?,

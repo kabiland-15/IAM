@@ -16,6 +16,7 @@
 mod admin;
 mod credentials;
 mod error;
+mod federated;
 mod lifecycle;
 mod links;
 mod mail;
@@ -36,6 +37,7 @@ use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
 
 pub use error::AccountError;
+pub use federated::{ExternalProfile, FederatedOutcome};
 #[doc(hidden)]
 pub use mail::testing;
 pub use mail::{LogMailer, MailError, Mailer, NullMailer, SmtpMailer, mailer_from_config};
@@ -43,8 +45,9 @@ pub use outbox::{OutboxDispatcher, backoff};
 pub use templates::{EmailContent, EmailTemplates};
 pub use types::{
     AccountEvent, AdminCreateUserRequest, Page, PasswordChangeReason, ProfileUpdate, ProfileView,
-    RegistrationRequest, RequestContext, UserStatus, UserView,
+    RegistrationRequest, RequestContext, UserStatus, UserView, VerifiedUser,
 };
+pub use verification::{CODES_PER_DAY, CODES_PER_HOUR, MAX_GUESSES};
 
 use crate::platform::Platform;
 

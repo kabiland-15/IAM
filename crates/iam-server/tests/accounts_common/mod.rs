@@ -147,15 +147,22 @@ impl Env {
 
     /// register -> verify; returns the subject of the ACTIVE user.
     pub async fn active_user(&self, email: &str, password: &str) -> String {
+        let (challenge, code) = self.registered(email, password).await;
         self.accounts
+            .verify_email_code(&challenge, &code, &self.ctx())
+            .await
+            .expect("verify")
+            .subject
+    }
+
+    /// Registers and returns the challenge and the mailed code.
+    pub async fn registered(&self, email: &str, password: &str) -> (String, String) {
+        let challenge = self
+            .accounts
             .register(self.request(email, password), &self.ctx())
             .await
             .expect("register");
-        let token = token_in(&self.latest_mail(email).await);
-        self.accounts
-            .verify_email(&token, password, &self.ctx())
-            .await
-            .expect("verify")
+        (challenge, code_in(&self.latest_mail(email).await))
     }
 
     pub async fn count(&self, sql: &str, binds: &[&str]) -> i64 {
@@ -264,4 +271,19 @@ pub fn token_in(mail: &SentMail) -> String {
         .unwrap_or_else(|| panic!("no token link in mail: {}", mail.subject))
         + "token=".len();
     mail.text[start..start + 43].to_string()
+}
+
+/// The six-digit code of a mail.
+pub fn code_in(mail: &SentMail) -> String {
+    let start = mail
+        .text
+        .find("code is: ")
+        .unwrap_or_else(|| panic!("no code in mail: {}", mail.subject))
+        + "code is: ".len();
+    mail.text[start..start + 6].to_string()
+}
+
+/// A code that is certainly not `right`.
+pub fn wrong(right: &str) -> String {
+    format!("{:06}", (right.parse::<u32>().unwrap() + 1) % 1_000_000)
 }

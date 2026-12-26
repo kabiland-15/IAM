@@ -61,6 +61,15 @@ impl fmt::Display for UserStatus {
     }
 }
 
+/// A person who has just proven who they are (a mailed code, an external provider): enough to start their session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedUser {
+    pub user_id: u64,
+    pub subject: String,
+    pub name: Option<String>,
+    pub tenant_id: u64,
+}
+
 /// Where a request came from, for the audit trail only. Never used for a decision.
 #[derive(Debug, Default, Clone)]
 pub struct RequestContext {

@@ -1,10 +1,10 @@
-//! Ported from the Java `EmailVerificationServiceTest`.
+//! Confirming an e-mail address with a six-digit code.
 
 mod accounts_common;
 
 use accounts_common::*;
 use chrono::Duration;
-use iam_server::accounts::AccountError;
+use iam_server::accounts::{AccountError, CODES_PER_HOUR, MAX_GUESSES, VerifiedUser};
 
 macro_rules! env {
     () => {
@@ -15,372 +15,216 @@ macro_rules! env {
     };
 }
 
-fn is_invalid(r: Result<String, AccountError>) -> bool {
-    matches!(r, Err(AccountError::InvalidToken))
+fn refused(r: Result<VerifiedUser, AccountError>) -> bool {
+    matches!(r, Err(AccountError::InvalidCode))
+}
+
+async fn verify(env: &Env, challenge: &str, code: &str) -> Result<VerifiedUser, AccountError> {
+    env.accounts
+        .verify_email_code(challenge, code, &env.ctx())
+        .await
 }
 
 #[tokio::test]
-async fn the_correct_link_and_password_activate_the_account() {
+async fn the_right_code_activates_the_account_exactly_once() {
     let env = env!();
     let email = unique_email();
-    env.accounts
-        .register(env.request(&email, PW), &env.ctx())
-        .await
-        .unwrap();
-    let token = token_in(&env.latest_mail(&email).await);
+    let (challenge, code) = env.registered(&email, PW).await;
+    assert_eq!(code.len(), 6);
+    let spaced = format!(" {} {} ", &code[..3], &code[3..]);
 
-    let subject = env
-        .accounts
-        .verify_email(&token, PW, &env.ctx())
-        .await
-        .unwrap();
+    let user = verify(&env, &challenge, &spaced).await.unwrap();
 
     let u = env.user(&email).await;
-    assert_eq!(subject, u.subject);
+    assert_eq!(user.subject, u.subject);
     assert_eq!(u.status, "ACTIVE");
     assert!(u.email_verified);
-    assert_eq!(
-        u.authz_version, 1,
-        "the status change bumps the authorization version"
-    );
-    assert!(
-        u.tokens_valid_after.is_none(),
-        "activation must not invalidate anything"
-    );
+    assert_eq!(u.authz_version, 1);
+    assert!(u.tokens_valid_after.is_none());
+    assert!(refused(verify(&env, &challenge, &code).await), "used once");
     assert_eq!(env.count("SELECT COUNT(*) FROM iam_authentication_events WHERE event_type='EMAIL_VERIFICATION' AND outcome='SUCCESS' AND subject = ?", &[&u.subject]).await, 1);
+    // neither the challenge nor the code rests in the database in a readable form
+    env.assert_nowhere_in_database(&[&challenge, PW]).await;
+    let stored = env
+        .text("SELECT code_hash FROM iam_email_verifications", &[])
+        .await;
+    assert!(stored.len() >= 32 && stored != code);
 }
 
 #[tokio::test]
-async fn a_wrong_password_neither_activates_nor_burns_the_link() {
+async fn a_code_expires_after_ten_minutes() {
     let env = env!();
-    let email = unique_email();
-    env.accounts
-        .register(env.request(&email, PW), &env.ctx())
-        .await
-        .unwrap();
-    let token = token_in(&env.latest_mail(&email).await);
-    assert!(is_invalid(
-        env.accounts
-            .verify_email(&token, "wrong wrong wrong wrong", &env.ctx())
-            .await
-    ));
-    assert!(is_invalid(
-        env.accounts.verify_email(&token, "", &env.ctx()).await
-    ));
-    assert_eq!(env.user(&email).await.status, "PENDING_VERIFICATION");
-    assert!(
-        env.accounts
-            .verify_email(&token, PW, &env.ctx())
-            .await
-            .is_ok()
-    );
+    let (challenge, code) = env.registered(&unique_email(), PW).await;
+    env.clock.advance(Duration::minutes(11));
+    assert!(refused(verify(&env, &challenge, &code).await));
+
+    let (challenge, code) = env.registered(&unique_email(), PW).await;
+    env.clock.advance(Duration::minutes(9));
+    assert!(verify(&env, &challenge, &code).await.is_ok());
 }
 
 #[tokio::test]
-async fn a_link_works_exactly_once() {
+async fn after_too_many_wrong_guesses_even_the_right_code_is_refused() {
     let env = env!();
     let email = unique_email();
-    env.accounts
-        .register(env.request(&email, PW), &env.ctx())
-        .await
-        .unwrap();
-    let token = token_in(&env.latest_mail(&email).await);
-    env.accounts
-        .verify_email(&token, PW, &env.ctx())
-        .await
-        .unwrap();
-    assert!(is_invalid(
-        env.accounts.verify_email(&token, PW, &env.ctx()).await
-    ));
-}
-
-#[tokio::test]
-async fn an_expired_link_is_rejected() {
-    let env = env!();
-    let email = unique_email();
-    env.accounts
-        .register(env.request(&email, PW), &env.ctx())
-        .await
-        .unwrap();
-    let token = token_in(&env.latest_mail(&email).await);
-    env.clock.advance(Duration::hours(25));
-    assert!(is_invalid(
-        env.accounts.verify_email(&token, PW, &env.ctx()).await
-    ));
-    assert_eq!(env.user(&email).await.status, "PENDING_VERIFICATION");
-}
-
-#[tokio::test]
-async fn a_link_is_still_valid_just_inside_its_lifetime() {
-    let env = env!();
-    let email = unique_email();
-    env.accounts
-        .register(env.request(&email, PW), &env.ctx())
-        .await
-        .unwrap();
-    let token = token_in(&env.latest_mail(&email).await);
-    env.clock
-        .advance(Duration::hours(23) + Duration::minutes(59));
-    assert!(
-        env.accounts
-            .verify_email(&token, PW, &env.ctx())
-            .await
-            .is_ok()
-    );
-}
-
-#[tokio::test]
-async fn every_kind_of_bad_token_gives_the_same_generic_failure() {
-    let env = env!();
-    let email = unique_email();
-    env.accounts
-        .register(env.request(&email, PW), &env.ctx())
-        .await
-        .unwrap();
-    let traversal = format!("../../etc/passwd{}", "x".repeat(28));
-    for bad in [
-        "",
-        "short",
-        &"x".repeat(43),
-        &"A".repeat(44),
-        &traversal,
-        "' OR '1'='1' --xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-    ] {
-        let err = env
-            .accounts
-            .verify_email(bad, PW, &env.ctx())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, AccountError::InvalidToken), "{bad:?}");
-        assert_eq!(err.to_string(), "The link is invalid or has expired.");
+    let (challenge, code) = env.registered(&email, PW).await;
+    for _ in 0..MAX_GUESSES {
+        assert!(refused(verify(&env, &challenge, &wrong(&code)).await));
     }
-    assert!(is_invalid(
-        env.accounts
-            .verify_email(&token_in(&env.latest_mail(&email).await), "", &env.ctx())
-            .await
-    ));
+    assert!(refused(verify(&env, &challenge, &code).await));
+    assert_eq!(env.user(&email).await.status, "PENDING_VERIFICATION");
+}
+
+#[tokio::test]
+async fn the_code_is_useless_without_the_challenge_of_the_browser_that_registered() {
+    let env = env!();
+    // an attacker registers the victim's address: the attacker holds a challenge, the victim gets the code
+    let victim = unique_email();
+    let (attackers_challenge, _) = env
+        .registered(&victim, "attacker controlled passphrase")
+        .await;
+    // the victim then registers for themselves: the latest password wins and the attacker's challenge is dead
+    let (challenge, code) = env.registered(&victim, PW).await;
+    assert!(refused(verify(&env, &attackers_challenge, &code).await));
+    let user = verify(&env, &challenge, &code).await.unwrap();
+    assert!(env.password_matches(user.user_id, PW).await);
+}
+
+#[tokio::test]
+async fn a_new_code_replaces_the_old_one_and_keeps_the_same_page_working() {
+    let env = env!();
+    let email = unique_email();
+    let (challenge, first) = env.registered(&email, PW).await;
+    // too soon: nothing is sent
+    let before = env.mailer.count_to(&email);
+    env.accounts
+        .resend_code(&challenge, &env.ctx())
+        .await
+        .unwrap();
+    env.deliver().await;
+    assert_eq!(env.mailer.count_to(&email), before);
+
+    env.clock.advance(Duration::seconds(61));
+    env.accounts
+        .resend_code(&challenge, &env.ctx())
+        .await
+        .unwrap();
+    let second = code_in(&env.latest_mail(&email).await);
+    if first != second {
+        assert!(refused(verify(&env, &challenge, &first).await));
+    }
+    assert!(verify(&env, &challenge, &second).await.is_ok());
+}
+
+#[tokio::test]
+async fn the_number_of_codes_per_hour_is_limited_and_a_limited_registration_changes_nothing() {
+    let env = env!();
+    let email = unique_email();
+    let mut last = env.registered(&email, PW).await;
+    for _ in 1..CODES_PER_HOUR {
+        last = env.registered(&email, PW).await;
+    }
+    let mails = env.mailer.count_to(&email);
+    let extra = env
+        .accounts
+        .register(env.request(&email, PW2), &env.ctx())
+        .await
+        .unwrap();
+    env.deliver().await;
+    assert_eq!(env.mailer.count_to(&email), mails);
+    assert!(refused(verify(&env, &extra, &last.1).await));
+    // the earlier page still works, with the earlier password
+    let user = verify(&env, &last.0, &last.1).await.unwrap();
+    assert!(env.password_matches(user.user_id, PW).await);
+}
+
+#[tokio::test]
+async fn an_address_that_already_has_an_account_gets_a_challenge_that_leads_nowhere() {
+    let env = env!();
+    let email = unique_email();
+    env.active_user(&email, PW).await;
+    let challenge = env
+        .accounts
+        .register(env.request(&email, PW2), &env.ctx())
+        .await
+        .unwrap();
+    assert_eq!(challenge.len(), 43);
+    env.deliver().await;
+    let before = env.mailer.count_to(&email);
+    env.accounts
+        .resend_code(&challenge, &env.ctx())
+        .await
+        .unwrap();
+    env.deliver().await;
+    assert_eq!(env.mailer.count_to(&email), before);
+    assert!(refused(verify(&env, &challenge, "000000").await));
+}
+
+#[tokio::test]
+async fn nonsense_is_refused_with_one_message() {
+    let env = env!();
+    let (challenge, code) = env.registered(&unique_email(), PW).await;
+    for (c, k) in [
+        ("", code.as_str()),
+        ("' OR '1'='1' --", code.as_str()),
+        (challenge.as_str(), ""),
+        (challenge.as_str(), "12345"),
+        (challenge.as_str(), "abcdef"),
+        (&"A".repeat(43), code.as_str()),
+    ] {
+        let err = verify(&env, c, k).await.unwrap_err();
+        assert_eq!(err.to_string(), "That code is wrong or has expired.");
+    }
+    assert!(verify(&env, &challenge, &code).await.is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_clicks_on_the_same_link_activate_once_and_the_rest_fail_cleanly() {
+async fn parallel_submits_activate_once() {
     let env = env!();
     let email = unique_email();
-    env.accounts
-        .register(env.request(&email, PW), &env.ctx())
-        .await
-        .unwrap();
-    let token = token_in(&env.latest_mail(&email).await);
-    let n = 6;
-    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(n));
+    let (challenge, code) = env.registered(&email, PW).await;
     let mut tasks = Vec::new();
-    for _ in 0..n {
-        let (accounts, token, ctx, barrier) = (
+    for _ in 0..4 {
+        let (accounts, challenge, code, ctx) = (
             env.accounts.clone(),
-            token.clone(),
+            challenge.clone(),
+            code.clone(),
             env.ctx(),
-            barrier.clone(),
         );
         tasks.push(tokio::spawn(async move {
-            barrier.wait().await;
-            accounts.verify_email(&token, PW, &ctx).await
+            accounts.verify_email_code(&challenge, &code, &ctx).await
         }));
     }
-    let (mut ok, mut invalid) = (0, 0);
+    let mut ok = 0;
     for t in tasks {
-        match t.await.unwrap() {
-            Ok(_) => ok += 1,
-            Err(AccountError::InvalidToken) => invalid += 1,
-            Err(other) => panic!("unexpected error: {other:?}"),
-        }
+        ok += u32::from(t.await.unwrap().is_ok());
     }
-    assert_eq!((ok, invalid), (1, n - 1));
-    assert_eq!(
-        env.user(&email).await.authz_version,
-        1,
-        "activated exactly once"
-    );
-    assert_eq!(env.count("SELECT COUNT(*) FROM iam_authentication_events WHERE event_type='EMAIL_VERIFICATION' AND outcome='SUCCESS'", &[]).await, 1);
+    assert_eq!(ok, 1);
+    assert_eq!(env.user(&email).await.authz_version, 1);
 }
 
 #[tokio::test]
-async fn pre_registration_takeover_is_blocked() {
-    let env = env!();
-    // 1. the attacker registers the VICTIM's address with the attacker's password
-    let victim = unique_email();
-    let attacker_password = "attacker controlled passphrase";
-    env.accounts
-        .register(env.request(&victim, attacker_password), &env.ctx())
-        .await
-        .unwrap();
-    // 2. the victim owns the mailbox and clicks the link, but does not know the attacker's password
-    let mailed = token_in(&env.latest_mail(&victim).await);
-    assert!(is_invalid(
-        env.accounts
-            .verify_email(&mailed, "my own guess at it 1234", &env.ctx())
-            .await
-    ));
-    assert_eq!(
-        env.user(&victim).await.status,
-        "PENDING_VERIFICATION",
-        "still pending: the attacker has no usable account"
-    );
-    // 3. the victim recovers through "forgot password": proves mailbox ownership and REPLACES the credential
-    env.accounts
-        .request_password_reset(&victim, &env.ctx())
-        .await
-        .unwrap();
-    let reset_token = token_in(&env.latest_mail(&victim).await);
-    env.accounts
-        .complete_password_reset(&reset_token, "the victims brand new passphrase", &env.ctx())
-        .await
-        .unwrap();
-    let u = env.user(&victim).await;
-    assert_eq!(u.status, "ACTIVE");
-    assert!(u.email_verified);
-    assert!(
-        !env.password_matches(u.id, attacker_password).await,
-        "the attacker's password is gone"
-    );
-    assert!(
-        env.password_matches(u.id, "the victims brand new passphrase")
-            .await
-    );
-    // and the attacker cannot use the old verification link any more either (the account is no longer pending)
-    assert!(is_invalid(
-        env.accounts
-            .verify_email(&mailed, attacker_password, &env.ctx())
-            .await
-    ));
-}
-
-#[tokio::test]
-async fn resend_is_generic_and_only_reaches_pending_self_registered_accounts() {
-    let env = env!();
-    let unknown = unique_email();
-    env.accounts
-        .resend_verification(&unknown, &env.ctx())
-        .await
-        .unwrap();
-    env.deliver().await;
-    assert_eq!(env.mailer.count_to(&unknown), 0);
-
-    let active = unique_email();
-    env.active_user(&active, PW).await;
-    let before = env.mailer.count_to(&active);
-    env.accounts
-        .resend_verification(&active, &env.ctx())
-        .await
-        .unwrap();
-    env.deliver().await;
-    assert_eq!(env.mailer.count_to(&active), before);
-
-    let pending = unique_email();
-    env.accounts
-        .register(env.request(&pending, PW), &env.ctx())
-        .await
-        .unwrap();
-    let first = token_in(&env.latest_mail(&pending).await);
-    env.accounts
-        .resend_verification(&pending, &env.ctx())
-        .await
-        .unwrap();
-    let second = token_in(&env.latest_mail(&pending).await);
-    assert_ne!(second, first);
-    assert!(
-        is_invalid(env.accounts.verify_email(&first, PW, &env.ctx()).await),
-        "the older link is superseded"
-    );
-    assert!(
-        env.accounts
-            .verify_email(&second, PW, &env.ctx())
-            .await
-            .is_ok()
-    );
-
-    // a syntactically invalid address is a validation error (it says nothing about accounts)
-    assert_eq!(
-        env.accounts
-            .resend_verification("nope", &env.ctx())
-            .await
-            .unwrap_err()
-            .code(),
-        Some("invalid_email")
-    );
-}
-
-#[tokio::test]
-async fn failures_are_audited_without_leaking_the_token() {
+async fn another_purpose_another_address_or_a_deleted_account_is_refused() {
     let env = env!();
     let email = unique_email();
-    env.accounts
-        .register(env.request(&email, PW), &env.ctx())
-        .await
-        .unwrap();
-    let token = token_in(&env.latest_mail(&email).await);
-    assert!(is_invalid(
-        env.accounts
-            .verify_email(&token, "nope nope nope nope nope", &env.ctx())
-            .await
-    ));
-    let uid = env.user(&email).await.id.to_string();
-    assert_eq!(env.count("SELECT COUNT(*) FROM iam_authentication_events WHERE event_type='EMAIL_VERIFICATION' AND outcome='FAILURE' AND user_id = ?", &[&uid]).await, 1);
-    assert_eq!(env.count("SELECT COUNT(*) FROM iam_authentication_events WHERE event_type='EMAIL_VERIFICATION' AND outcome='FAILURE' AND failure_reason = 'invalid_token'", &[]).await, 1);
-    // and a garbage token is audited too, without a user
-    assert!(is_invalid(
-        env.accounts
-            .verify_email("not even close", PW, &env.ctx())
-            .await
-    ));
-    assert_eq!(env.count("SELECT COUNT(*) FROM iam_authentication_events WHERE event_type='EMAIL_VERIFICATION' AND outcome='FAILURE' AND user_id IS NULL", &[]).await, 1);
-    env.assert_nowhere_in_database(&[&token, "nope nope nope nope nope", "not even close"])
-        .await;
-}
-
-#[tokio::test]
-async fn a_link_of_another_purpose_or_for_another_address_or_state_is_refused() {
-    let env = env!();
-    // purpose EMAIL_CHANGE must not activate a pending account
-    let email = unique_email();
-    env.accounts
-        .register(env.request(&email, PW), &env.ctx())
-        .await
-        .unwrap();
+    let (challenge, code) = env.registered(&email, PW).await;
     env.exec(
         "UPDATE iam_email_verifications SET purpose = 'EMAIL_CHANGE'",
         &[],
     )
     .await;
-    let token = token_in(&env.latest_mail(&email).await);
-    assert!(is_invalid(
-        env.accounts.verify_email(&token, PW, &env.ctx()).await
-    ));
+    assert!(refused(verify(&env, &challenge, &code).await));
     env.exec(
-        "UPDATE iam_email_verifications SET purpose = 'REGISTRATION'",
+        "UPDATE iam_email_verifications SET purpose = 'REGISTRATION', email = 'someone.else@example.com'",
         &[],
     )
     .await;
-    // the address on the link must still be the account's address
-    env.exec(
-        "UPDATE iam_email_verifications SET email = 'someone.else@example.com'",
-        &[],
-    )
-    .await;
-    assert!(is_invalid(
-        env.accounts.verify_email(&token, PW, &env.ctx()).await
-    ));
-    env.exec(
-        "UPDATE iam_email_verifications SET email = ?",
-        &[&env.user(&email).await.email],
-    )
-    .await;
-    // a deleted account cannot be activated by a link that was already out there
+    assert!(refused(verify(&env, &challenge, &code).await));
     let subject = env.user(&email).await.subject;
     env.accounts
         .delete(None, &subject, &env.ctx())
         .await
         .unwrap();
-    assert!(is_invalid(
-        env.accounts.verify_email(&token, PW, &env.ctx()).await
-    ));
+    assert!(refused(verify(&env, &challenge, &code).await));
     assert_eq!(env.user_by_subject(&subject).await.status, "DELETED");
 }

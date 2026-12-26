@@ -36,10 +36,13 @@ jsonwebtoken.workspace = true
 ring.workspace = true
 regex.workspace = true
 unicode-normalization.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls", "tokio1"] }
 
 [dev-dependencies]
 http-body-util.workspace = true
 tower = { workspace = true, features = ["util"] }
 tempfile.workspace = true
+# only to make a throw-away RSA key for the fake external provider in the tests
+rsa = "0.9"
 iam-client.workspace = true

@@ -107,6 +107,13 @@ pub struct NewClient {
     pub allow_client_credentials: bool,
 }
 
+pub struct AppSummary {
+    pub key: String,
+    pub name: String,
+    pub restricted: bool,
+    pub clients: Vec<Client>,
+}
+
 /// A redirect URI must be absolute, https (or http on loopback), with no fragment, no user-info and no wildcard.
 pub fn validate_redirect_uri(uri: &str) -> Result<(), String> {
     let (scheme, rest) = uri
@@ -268,6 +275,59 @@ impl Registry {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Single sign-on for everybody (`restricted = false`) or only for the people granted access. Returns `false` when nothing
+    /// changed. The IAM's own application stays as it is.
+    pub async fn set_restricted(
+        &self,
+        app_key: &str,
+        restricted: bool,
+    ) -> Result<bool, RegistryError> {
+        let row: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT is_system, require_user_assignment FROM iam_applications WHERE app_key = ?",
+        )
+        .bind(app_key)
+        .fetch_optional(self.pool())
+        .await?;
+        match row {
+            None => invalid(format!("no application '{app_key}'")),
+            Some((true, _)) => invalid("the IAM's own application cannot be changed"),
+            Some((false, current)) if current == restricted => Ok(false),
+            Some(_) => {
+                sqlx::query("UPDATE iam_applications SET require_user_assignment = ?, policy_epoch = policy_epoch + 1 WHERE app_key = ?")
+                    .bind(restricted)
+                    .bind(app_key)
+                    .execute(self.pool())
+                    .await?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Every application except the IAM's own, with the clients that sign people in or act for it.
+    pub async fn list_applications(&self) -> Result<Vec<AppSummary>, sqlx::Error> {
+        let apps: Vec<(u64, String, String, bool)> = sqlx::query_as("SELECT id, app_key, name, require_user_assignment FROM iam_applications WHERE is_system = 0 ORDER BY app_key")
+            .fetch_all(self.pool())
+            .await?;
+        let mut out = Vec::with_capacity(apps.len());
+        for (id, key, name, restricted) in apps {
+            let ids: Vec<String> = sqlx::query_scalar("SELECT client_id FROM iam_oauth_clients WHERE application_id = ? ORDER BY client_id")
+                .bind(id)
+                .fetch_all(self.pool())
+                .await?;
+            let mut clients = Vec::new();
+            for client_id in ids {
+                clients.extend(self.find_client(&client_id).await?);
+            }
+            out.push(AppSummary {
+                key,
+                name,
+                restricted,
+                clients,
+            });
+        }
+        Ok(out)
     }
 
     pub async fn add_scope(

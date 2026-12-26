@@ -91,6 +91,7 @@ SUFFIX="$(python3 -c 'import secrets;print(secrets.token_hex(4))')"
 ALICE="alice-$SUFFIX@example.test"; BOB="bob-$SUFFIX@example.test"; PASSWORD="correct horse battery staple"
 printf '%s\n' "$PASSWORD" | "$IAM_BIN" user create --email "$ALICE" --name "Alice Anders" --password-stdin >/dev/null 2>&1 && pass "alice created" || fail "alice created"
 printf '%s\n' "$PASSWORD" | "$IAM_BIN" user create --email "$BOB" --name "Bob Brown" --password-stdin >/dev/null 2>&1 && pass "bob created" || fail "bob created"
+"$IAM_BIN" app access --app chess --restricted >/dev/null 2>&1 && pass "chess is restricted for this run" || fail "restrict chess"
 "$IAM_BIN" access grant --user "$ALICE" --app chess >/dev/null 2>&1 && pass "alice may use chess (bob may not)" || fail "grant alice"
 
 "$IAM_BIN" > "$WORK/iam.out" 2>&1 &
