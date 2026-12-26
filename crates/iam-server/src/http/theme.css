@@ -1,0 +1,18 @@
+/* Emerald: the default colours of every application built here. Copy this file into a new application and use the
+   variables, so that one change of colour stays one change. See docs/THEME.md. */
+:root {
+  color-scheme: light dark;
+  --brand: #14503a; --brand-deep: #0b2d21; --gold: #d9a441;
+  --page: radial-gradient(ellipse at 50% -10%, #1f6b4d 0%, #14503a 45%, #0b2d21 100%);
+  --card: #fdf8ea; --ink: #2b2218; --muted: #6e6250; --line: #d9cca9; --field: #fffdf6;
+  --accent: #14503a; --accent-hover: #1b6549; --accent-ink: #fdf8ea; --link: #14503a; --focus: #a87612;
+  --bad: #a3271c; --bad-bg: #fbe9e4; --good: #1d6b38; --good-bg: #e6f2e2;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: radial-gradient(ellipse at 50% -10%, #14503a 0%, #0d3325 45%, #06170f 100%);
+    --card: #12261d; --ink: #f1e7cc; --muted: #b5ac93; --line: #2f4a3c; --field: #0d1d16;
+    --accent: #d9a441; --accent-hover: #e8b95c; --accent-ink: #1d1608; --link: #e8bd66; --focus: #e8bd66;
+    --bad: #ff9d92; --bad-bg: #3a1d18; --good: #93d79a; --good-bg: #16331f;
+  }
+}

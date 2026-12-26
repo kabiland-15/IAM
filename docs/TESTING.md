@@ -24,6 +24,19 @@ tampered token is refused, a code works once, an old refresh token revokes the f
 (live check), sign-out ends the token, the chess account cannot read the IAM database and the other way round, chess stores only the
 IAM's id (no e-mail), and no token, code, password or secret is in any log. It prints `ALL CHECKS PASSED` and exits 0, or the number of failures.
 
+## Two test people, quickest way
+
+Set `TEST_USERS=true` and start the zip bundle (see the chess repository, `docs/INSTALL.md`), or by hand:
+
+```bash
+cargo run -p iam-server -- migrate
+cargo run -p iam-server -- dev-users          # alice@example.test and bob@example.test may play chess
+```
+
+Passwords are written to `.iam-dev/test-users.txt` and chess's settings to `.iam-dev/chess-iam.env` (load them into the
+chess server's environment). Use a private window for the second person: tabs of one window share the sign-in.
+`dev-users` refuses to run on a public service.
+
 ## 3. By hand, in a browser (the part no script covers)
 
 ```bash

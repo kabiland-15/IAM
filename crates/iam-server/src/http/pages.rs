@@ -44,7 +44,11 @@ pub async fn css() -> Response {
 
 pub async fn current_session(state: &AppState, headers: &HeaderMap) -> Option<Session> {
     let cookie = util::get_cookie(headers, util::session_cookie_name(&state.platform.config))?;
-    state.sessions.find(&cookie).await.ok().flatten()
+    let session = state.sessions.find(&cookie).await.ok().flatten();
+    if let Some(s) = &session {
+        crate::logging::identified(&s.subject, s.name.as_deref());
+    }
+    session
 }
 
 fn clear_cookie(state: &AppState, name: &str) -> HeaderValue {
@@ -112,6 +116,7 @@ pub async fn login_submit(
     };
     match state.login.authenticate(attempt).await {
         Ok(user) => {
+            crate::logging::identified(&user.subject, user.name.as_deref());
             // a fresh session id at every sign-in (session fixation); a previous one in this browser ends
             if let Some(old) = current_session(&state, &headers).await {
                 let _ = state

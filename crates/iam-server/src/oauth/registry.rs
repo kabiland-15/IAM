@@ -417,6 +417,69 @@ impl Registry {
         Ok(pk)
     }
 
+    /// Replaces the redirect addresses of a public client, for when an application moves to another address. Returns `false` when
+    /// they were already these.
+    pub async fn set_redirect_uris(
+        &self,
+        client_id: &str,
+        redirects: &[String],
+        post_logout: &[String],
+    ) -> Result<bool, RegistryError> {
+        let Some(client) = self.find_client(client_id).await? else {
+            return invalid(format!("no client '{client_id}'"));
+        };
+        if client.redirect_uris.is_empty() || redirects.is_empty() {
+            return invalid(
+                "only a client that signs people in has redirect URIs, and it needs at least one",
+            );
+        }
+        for u in redirects.iter().chain(post_logout) {
+            validate_redirect_uri(u).map_err(RegistryError::Invalid)?;
+        }
+        if client.redirect_uris == redirects && client.post_logout_uris == post_logout {
+            return Ok(false);
+        }
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("DELETE FROM iam_oauth_client_redirect_uris WHERE client_pk = ?")
+            .bind(client.pk)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM iam_oauth_client_post_logout_uris WHERE client_pk = ?")
+            .bind(client.pk)
+            .execute(&mut *tx)
+            .await?;
+        for u in redirects {
+            sqlx::query(
+                "INSERT INTO iam_oauth_client_redirect_uris (client_pk, redirect_uri) VALUES (?,?)",
+            )
+            .bind(client.pk)
+            .bind(u)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for u in post_logout {
+            sqlx::query("INSERT INTO iam_oauth_client_post_logout_uris (client_pk, redirect_uri) VALUES (?,?)")
+                .bind(client.pk)
+                .bind(u)
+                .execute(&mut *tx)
+                .await?;
+        }
+        self.platform
+            .audit
+            .audit(
+                &mut *tx,
+                crate::audit::AuditEntry::new(
+                    "client.redirects",
+                    crate::audit::Outcome::Success,
+                    crate::audit::Actor::System,
+                )
+                .target("client", client_id),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Makes a new secret for a confidential client and returns it. **This is the only time it exists in the clear.**
     pub async fn create_client_secret(
         &self,

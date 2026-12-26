@@ -5,6 +5,7 @@
 //! never accepted on the command line (a password is read from standard input), so they do not land in the shell history or `ps`.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iam_core::{EmailAddress, PasswordContext, tokens};
@@ -86,6 +87,7 @@ iam-server app register --key K --name N [--audience A] [--open]      (--open: e
 iam-server app scope --app K --name S [--description D]
 iam-server client register --app K --id ID --name N --type public|confidential --redirect URI [--redirect URI]
         [--post-logout URI] --scope S [--scope S] [--access-ttl SECONDS] [--refresh-ttl SECONDS] [--client-credentials]
+iam-server client set-redirects --id ID --redirect URI [--redirect URI] [--post-logout URI]   (after an address change)
 iam-server client secret --id ID            make a secret for a confidential client (shown once)
 iam-server client enable|disable --id ID
 iam-server user create --email E --name \"Given Family\" --password-stdin
@@ -96,6 +98,9 @@ iam-server permission create --app K --key PERMISSION
 iam-server role map --app K --role ROLE --permission PERMISSION
 iam-server role assign|unassign --user E --app K --role ROLE
 iam-server partitions                       add next months' audit partitions, drop those past retention (needs the OWNER account)
+iam-server dev-users [--out .iam-dev] [--chess-origin URL]
+        development only: registers chess and makes two test people who may play it; writes their passwords and chess's
+        settings into the --out folder (never on a service that is public or listens beyond this machine)
 iam-server setup-chess [--chess-origin http://localhost:8080] [--rotate-secret]
 ";
 
@@ -167,6 +172,24 @@ impl Cli {
                 Ok(format!("Scope {} added.", a.need("name")?))
             }
             ["client", "register"] => self.client_register(&a).await,
+            ["client", "set-redirects"] => {
+                let redirects = a.many("redirect");
+                let mut post_logout = a.many("post-logout");
+                if post_logout.is_empty() {
+                    post_logout = redirects.clone();
+                }
+                let id = a.need("id")?;
+                let changed = self
+                    .registry
+                    .set_redirect_uris(id, &redirects, &post_logout)
+                    .await
+                    .map_err(s)?;
+                Ok(if changed {
+                    format!("Client {id} now signs in at {}.", redirects.join(", "))
+                } else {
+                    format!("Client {id} already had these addresses.")
+                })
+            }
             ["client", "secret"] => {
                 let secret = self
                     .registry
@@ -309,6 +332,7 @@ impl Cli {
                 })
             }
             ["setup-chess"] => self.setup_chess(&a).await,
+            ["dev-users"] => self.dev_users(&a).await,
             [] | ["help"] => Ok(HELP.to_string()),
             other => Err(format!("unknown command: {}\n\n{HELP}", other.join(" "))),
         }
@@ -391,18 +415,28 @@ impl Cli {
     async fn user_create(&self, a: &Args) -> Result<String, String> {
         let email = EmailAddress::parse(a.need("email")?).map_err(|e| e.message)?;
         let name = a.need("name")?.trim().to_string();
-        let (given, family) = name
-            .split_once(' ')
-            .map(|(g, f)| (g.trim().to_string(), f.trim().to_string()))
-            .unwrap_or((name.clone(), String::new()));
         if !a.switch("password-stdin") {
             return Err("--password-stdin is required (the password is read from standard input, never from the command line)".into());
         }
         let password = (self.read_password)().ok_or("no password on standard input")?;
+        self.create_account(&email.display, &name, &password).await
+    }
+
+    async fn create_account(
+        &self,
+        email: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<String, String> {
+        let email = EmailAddress::parse(email).map_err(|e| e.message)?;
+        let (given, family) = name
+            .split_once(' ')
+            .map(|(g, f)| (g.trim().to_string(), f.trim().to_string()))
+            .unwrap_or((name.to_string(), String::new()));
         self.platform
             .password_policy
             .require(
-                &password,
+                password,
                 &PasswordContext {
                     email: Some(email.normalized.clone()),
                     given_name: Some(given.clone()),
@@ -413,7 +447,7 @@ impl Cli {
         let hash = self
             .platform
             .hasher
-            .hash(&password)
+            .hash(password)
             .await
             .map_err(|e| e.to_string())?;
         let now = self.platform.clock.now().naive_utc();
@@ -440,7 +474,7 @@ impl Cli {
         .execute(&mut *tx)
         .await
         .map_err(s)?;
-        sqlx::query("INSERT INTO iam_user_profiles (user_id, given_name, family_name, display_name, created_at) VALUES (?,?,?,?,?)").bind(id).bind(&given).bind(&family).bind(&name).bind(now).execute(&mut *tx).await.map_err(s)?;
+        sqlx::query("INSERT INTO iam_user_profiles (user_id, given_name, family_name, display_name, created_at) VALUES (?,?,?,?,?)").bind(id).bind(&given).bind(&family).bind(name).bind(now).execute(&mut *tx).await.map_err(s)?;
         self.platform
             .audit
             .audit(
@@ -455,6 +489,95 @@ impl Cli {
             "Created {} ({}). They can sign in now.",
             email.display, subject
         ))
+    }
+
+    /// Everything two people need to try the whole thing on one machine. Safe to run again: it keeps the same passwords.
+    async fn dev_users(&self, a: &Args) -> Result<String, String> {
+        let config = &self.platform.config;
+        let local = config.issuer.starts_with("http://localhost:")
+            || config.issuer.starts_with("http://127.0.0.1:");
+        if config.public_facing || !config.listens_locally_only() || !local {
+            return Err("dev-users makes throw-away accounts, so it only runs on a service that listens on this machine and has a localhost issuer".into());
+        }
+        let out = PathBuf::from(a.one("out").unwrap_or(".iam-dev"));
+        std::fs::create_dir_all(&out).map_err(s)?;
+        let users_file = out.join("test-users.txt");
+        let env_file = out.join("chess-iam.env");
+
+        let mut known: HashMap<String, String> = std::fs::read_to_string(&users_file)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once(' '))
+            .map(|(e, p)| (e.to_string(), p.to_string()))
+            .collect();
+        let mut lines =
+            vec!["# Test accounts for this machine only: e-mail, then password.".to_string()];
+        let mut report = Vec::new();
+
+        // chess first: the access grants below need the application to exist.
+        let mut setup = Args::default();
+        setup
+            .flags
+            .insert("chess-origin".into(), a.many("chess-origin"));
+        if !env_file.exists() {
+            setup
+                .flags
+                .insert("rotate-secret".into(), vec![String::new()]);
+        }
+        let printed = self.setup_chess(&setup).await?;
+
+        for (email, name) in [
+            ("alice@example.test", "Alice Test"),
+            ("bob@example.test", "Bob Test"),
+        ] {
+            let exists: Option<u64> =
+                sqlx::query_scalar("SELECT id FROM iam_users WHERE email_normalized = ?")
+                    .bind(
+                        EmailAddress::parse(email)
+                            .map_err(|e| e.message)?
+                            .normalized,
+                    )
+                    .fetch_optional(&self.platform.pool)
+                    .await
+                    .map_err(s)?;
+            let password = match (exists, known.remove(email)) {
+                (Some(_), Some(password)) => password,
+                (Some(_), None) => {
+                    return Err(format!(
+                        "{email} already exists but its password is not in {}. Use \"forgot password\" on the sign-in page, or start from an empty IAM database.",
+                        users_file.display()
+                    ));
+                }
+                (None, _) => {
+                    let password = tokens::generate();
+                    self.create_account(email, name, &password).await?;
+                    password
+                }
+            };
+            self.authz
+                .grant_access(None, email, "chess", 1)
+                .await
+                .map_err(s)?;
+            lines.push(format!("{email} {password}"));
+            report.push(format!("  {email} ({name}) may play"));
+        }
+        write_private(&users_file, &(lines.join("\n") + "\n"))?;
+
+        if !env_file.exists() {
+            let settings: Vec<&str> = printed
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("CHESS_"))
+                .collect();
+            write_private(&env_file, &(settings.join("\n") + "\n"))?;
+        }
+        report.push(format!("Passwords: {}", users_file.display()));
+        report.push(format!(
+            "Settings for the chess server: {}",
+            env_file.display()
+        ));
+        Ok(report.join("\n"))
     }
 
     async fn user_list(&self) -> Result<String, String> {
@@ -535,6 +658,17 @@ impl Cli {
                 "registered browser client chess-web for {}",
                 redirects.join(", ")
             ));
+        } else if !a.many("chess-origin").is_empty()
+            && self
+                .registry
+                .set_redirect_uris("chess-web", &redirects, &redirects)
+                .await
+                .map_err(s)?
+        {
+            out.push(format!(
+                "browser client chess-web now signs in at {}",
+                redirects.join(", ")
+            ));
         } else {
             out.push(
                 "browser client chess-web already exists (its redirect addresses were not changed)"
@@ -597,6 +731,19 @@ impl Cli {
         );
         Ok(out.join("\n"))
     }
+}
+
+/// Writes a file only its owner can read.
+fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 fn s(e: impl std::fmt::Display) -> String {

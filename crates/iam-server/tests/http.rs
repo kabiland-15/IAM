@@ -448,7 +448,8 @@ async fn pages_and_answers_carry_the_security_headers_and_no_secret_is_cached() 
             && !page.body.contains("<script")
     );
     assert_eq!(page.header("x-content-type-options"), "nosniff");
-    assert_eq!(page.header("referrer-policy"), "no-referrer");
+    // "no-referrer" would make a browser send `Origin: null` with the sign-in form, which the CSRF check refuses.
+    assert_eq!(page.header("referrer-policy"), "same-origin");
     assert_eq!(page.header("x-frame-options"), "DENY");
     assert_eq!(page.header("cache-control"), "no-store");
     assert!(

@@ -12,7 +12,7 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-CHESS_DIR="${CHESS_DIR:-$HERE/../chess-platform-rs}"
+CHESS_DIR="${CHESS_DIR:-$HERE/../ChessPlatform}"
 IAM_URL="http://localhost:${IAM_PORT:-9000}"
 CHESS_URL="http://localhost:${CHESS_PORT:-8080}"
 WORK="$(mktemp -d)"

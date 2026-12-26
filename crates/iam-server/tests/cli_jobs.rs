@@ -117,6 +117,39 @@ async fn setup_chess_registers_everything_once_prints_the_settings_and_never_pri
             && again.contains("<unchanged"),
         "{again}"
     );
+    // the application moved to a domain: the same command with the new address replaces the redirect URIs
+    let moved = run(&c, "setup-chess --chess-origin https://chess.test.example")
+        .await
+        .unwrap();
+    assert!(
+        moved.contains("now signs in at https://chess.test.example/"),
+        "{moved}"
+    );
+    let web = w.registry.find_client("chess-web").await.unwrap().unwrap();
+    let new = vec!["https://chess.test.example/".to_string()];
+    assert!(web.redirect_uris == new && web.post_logout_uris == new);
+    // without an address nothing is touched
+    run(&c, "setup-chess").await.unwrap();
+    let web = w.registry.find_client("chess-web").await.unwrap().unwrap();
+    assert_eq!(web.redirect_uris, new);
+    // any application can be moved by hand, and a plain-http domain is refused without changing anything
+    assert!(
+        run(
+            &c,
+            "client set-redirects --id chess-web --redirect http://chess.test.example/"
+        )
+        .await
+        .is_err()
+    );
+    let web = w.registry.find_client("chess-web").await.unwrap().unwrap();
+    assert_eq!(web.redirect_uris, new);
+    let by_hand = run(
+        &c,
+        "client set-redirects --id chess-web --redirect http://localhost:8080/",
+    )
+    .await
+    .unwrap();
+    assert!(by_hand.contains("now signs in at"), "{by_hand}");
     // a deliberate rotation makes a second, working secret
     let rotated = run(&c, "setup-chess --rotate-secret").await.unwrap();
     let second = rotated
@@ -475,4 +508,59 @@ async fn expired_links_and_delivered_mail_rows_are_purged_after_a_week() {
         .await
         .unwrap();
     assert_eq!(left, 1, "the link that is still valid stays");
+}
+
+#[tokio::test]
+async fn dev_users_makes_two_people_who_may_play_keeps_their_passwords_and_refuses_a_real_service()
+{
+    let Some((_unused, w)) = fresh().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let line = format!("dev-users --out {}", dir.path().display());
+    let mut c = cli(&w, None);
+    // The test world's issuer is a public https address: throw-away accounts are refused there, and nothing is written.
+    assert!(run(&c, &line).await.unwrap_err().contains("this machine"));
+    assert!(!dir.path().join("test-users.txt").exists());
+
+    let mut config = (*c.platform.config).clone();
+    config.issuer = "http://localhost:9000".into();
+    config.public_facing = false;
+    config.bind_address = "127.0.0.1".into();
+    c.platform.config = Arc::new(config);
+
+    let out = run(&c, &line).await.unwrap();
+    let users = std::fs::read_to_string(dir.path().join("test-users.txt")).unwrap();
+    let chess = std::fs::read_to_string(dir.path().join("chess-iam.env")).unwrap();
+    for email in ["alice@example.test", "bob@example.test"] {
+        let password = users
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{email} ")))
+            .expect("a password is kept");
+        assert!(!out.contains(password), "a password is never printed");
+    }
+    assert!(chess.contains("CHESS_AUTH=iam"));
+    let secret = chess
+        .lines()
+        .find_map(|l| l.strip_prefix("CHESS_IAM_API_CLIENT_SECRET="))
+        .expect("the back end's secret");
+    assert!(!secret.starts_with('<') && !out.contains(secret));
+    let granted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM iam_user_app_access WHERE status = 'ACTIVE' AND user_id IN (SELECT id FROM iam_users WHERE email_normalized IN ('alice@example.test','bob@example.test'))",
+    )
+    .fetch_one(&w.platform.pool)
+    .await
+    .unwrap();
+    assert_eq!(granted, 2);
+
+    // Again: same passwords, same settings.
+    run(&c, &line).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("test-users.txt")).unwrap(),
+        users
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("chess-iam.env")).unwrap(),
+        chess
+    );
 }
