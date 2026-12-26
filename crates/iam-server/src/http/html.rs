@@ -1,28 +1,33 @@
 //! The sign-in pages: plain server-rendered HTML, no JavaScript, one stylesheet served from the IAM's own address. That lets the
 //! content-security policy be `default-src 'none'; style-src 'self'`, so no injected script or inline style can ever run.
 
-pub const CSS: &str = r#"
-:root { color-scheme: light dark; --bg:#f5f6f8; --card:#fff; --ink:#1b1f24; --muted:#5b6672; --line:#d5dae0; --accent:#2457d6; --bad:#b3261e; --good:#1b7a3e; }
-@media (prefers-color-scheme: dark) { :root { --bg:#14171b; --card:#1c2026; --ink:#e8ebef; --muted:#9aa5b1; --line:#323a44; --accent:#7ba3ff; --bad:#ff8a80; --good:#6fd08c; } }
+pub const CSS: &str = concat!(
+    include_str!("theme.css"),
+    r#"
 * { box-sizing: border-box; }
-body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
-main { width:100%; max-width:26rem; margin:1.5rem; padding:2rem; background:var(--card); border:1px solid var(--line); border-radius:12px; }
-h1 { font-size:1.35rem; margin:0 0 1rem; }
+html { background:var(--brand-deep); }
+body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:var(--page); color:var(--ink); font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+main { width:100%; max-width:26rem; margin:1.5rem; padding:2.25rem 2rem 2rem; background:var(--card); border-top:6px solid var(--gold); border-radius:14px; box-shadow:0 18px 50px rgba(0,0,0,.35); }
+h1 { font:600 1.75rem/1.2 "Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif; margin:0 0 1.1rem; text-align:center; color:var(--link); }
+h1::after { content:""; display:block; width:3rem; height:3px; margin:.6rem auto 0; border-radius:2px; background:var(--gold); }
 p { margin:.6rem 0; }
-label { display:block; margin:.9rem 0 .25rem; font-size:.9rem; color:var(--muted); }
-input[type=text], input[type=email], input[type=password] { width:100%; padding:.6rem .7rem; font:inherit; color:inherit; background:transparent; border:1px solid var(--line); border-radius:8px; }
-input:focus-visible, button:focus-visible, a:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-button { margin-top:1.2rem; width:100%; padding:.65rem; font:inherit; font-weight:600; color:#fff; background:var(--accent); border:0; border-radius:8px; cursor:pointer; }
+label { display:block; margin:.9rem 0 .25rem; font-size:.9rem; font-weight:600; color:var(--muted); }
+input[type=text], input[type=email], input[type=password] { width:100%; padding:.65rem .75rem; font:inherit; color:inherit; background:var(--field); border:1px solid var(--line); border-radius:8px; }
+input:focus-visible, button:focus-visible, a:focus-visible { outline:3px solid var(--focus); outline-offset:2px; }
+button { margin-top:1.3rem; width:100%; padding:.7rem; font:inherit; font-weight:700; color:var(--accent-ink); background:var(--accent); border:0; border-radius:8px; cursor:pointer; }
+button:hover { background:var(--accent-hover); }
 button.secondary { color:var(--ink); background:transparent; border:1px solid var(--line); }
-a { color:var(--accent); }
-.links { margin-top:1rem; font-size:.9rem; display:flex; justify-content:space-between; gap:1rem; flex-wrap:wrap; }
-.error { color:var(--bad); border-left:3px solid var(--bad); padding:.4rem .7rem; margin:.8rem 0; }
-.ok { color:var(--good); border-left:3px solid var(--good); padding:.4rem .7rem; margin:.8rem 0; }
+button.secondary:hover { border-color:var(--gold); }
+a { color:var(--link); }
+.links { margin-top:1.1rem; font-size:.9rem; display:flex; justify-content:space-between; gap:1rem; flex-wrap:wrap; }
+.error { color:var(--bad); background:var(--bad-bg); border-left:3px solid var(--bad); border-radius:6px; padding:.5rem .75rem; margin:.8rem 0; }
+.ok { color:var(--good); background:var(--good-bg); border-left:3px solid var(--good); border-radius:6px; padding:.5rem .75rem; margin:.8rem 0; }
 .muted { color:var(--muted); font-size:.9rem; }
 table { width:100%; border-collapse:collapse; font-size:.9rem; margin-top:.5rem; }
 td, th { text-align:left; padding:.35rem .25rem; border-bottom:1px solid var(--line); vertical-align:top; }
 form.inline { display:inline; } form.inline button { width:auto; margin:0; padding:.25rem .6rem; }
-"#;
+"#
+);
 
 /// Escapes text for HTML element content and quoted attribute values.
 pub fn escape(s: &str) -> String {
@@ -43,7 +48,7 @@ pub fn escape(s: &str) -> String {
 pub fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <meta name=\"referrer\" content=\"no-referrer\"><title>{}</title><link rel=\"stylesheet\" href=\"/assets/iam.css\"></head><body><main>{}</main></body></html>",
+         <meta name=\"referrer\" content=\"same-origin\"><title>{}</title><link rel=\"stylesheet\" href=\"/assets/iam.css\"></head><body><main>{}</main></body></html>",
         escape(title),
         body
     )

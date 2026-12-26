@@ -818,6 +818,7 @@ impl OAuth {
         let now = self.platform.clock.now();
         let user = db!(self.user_state(user_id).await)
             .ok_or_else(|| OAuthError::grant("the account no longer exists"))?;
+        crate::logging::identified(&user.subject, user.display_name.as_deref());
         let granted: Vec<String> = match only_scopes {
             Some(subset) => scopes
                 .iter()
@@ -1245,6 +1246,9 @@ impl OAuth {
                 "the access token is not valid",
             ));
         };
+        if let Some(subject) = claims["sub"].as_str() {
+            crate::logging::identified(subject, None);
+        }
         let scopes: Vec<&str> = claims["scope"]
             .as_str()
             .unwrap_or("")
@@ -1270,6 +1274,7 @@ impl OAuth {
         let mut out = json!({"sub": sub});
         if scopes.contains(&"profile") {
             out["name"] = json!(user.display_name);
+            crate::logging::identified(&user.subject, user.display_name.as_deref());
             out["given_name"] = json!(user.given_name);
             out["family_name"] = json!(user.family_name);
             out["locale"] = json!(user.locale);

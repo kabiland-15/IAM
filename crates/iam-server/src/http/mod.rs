@@ -149,6 +149,7 @@ pub fn router(state: AppState) -> Router {
             security_headers,
         ))
         .layer(middleware::from_fn_with_state(trust_proxy, util::client_ip))
+        .layer(middleware::from_fn(crate::logging::remember_who))
         .with_state(state)
 }
 
@@ -168,7 +169,9 @@ async fn security_headers(State(state): State<AppState>, request: Request, next:
     for (name, value) in [
         ("content-security-policy", csp),
         ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "no-referrer"),
+        // Not "no-referrer": under it a browser sends `Origin: null` with our own forms, and the CSRF check refuses them.
+        // "same-origin" still sends nothing to any other site.
+        ("referrer-policy", "same-origin"),
         ("x-frame-options", "DENY"),
         ("cross-origin-opener-policy", "same-origin"),
     ] {
