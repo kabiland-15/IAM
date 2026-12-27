@@ -16,7 +16,7 @@ people.** A later application gets its own database, its own account, and is reg
 1. **Databases and accounts.** `mysql -u root -p < deploy/mysql-setup.sql` (change the passwords first) here, and chess's own `deploy/mysql-setup.sql`.
 2. **Build** `cargo build --release -p iam-server`; copy `target/release/iam-server` to `/opt/iam/`.
 3. **Secrets.** `openssl rand -base64 32` twice: `IAM_KEK` and `IAM_HMAC_KEY`. Store copies **off the machine** (without the KEK the stored signing keys cannot be opened).
-4. **Settings.** `/etc/iam/iam.env` from `deploy/iam.env.example` (`chmod 640`, owner `root:iam`).
+4. **Settings.** `/etc/iam/iam.env` from `deploy/iam.env.example` (`chmod 640`, owner `root:iam`). Create the log folder: `install -d -m 750 -o iam -g iam /var/log/iam` (the service and the partition job both write there).
 5. **Tables.** With the owner URL: `IAM_DATABASE_URL=mysql://iam_migrate:...@127.0.0.1:3306/iam /opt/iam/iam-server migrate`.
 6. **Rights for the service account** (after every migrate): `DB=iam ./deploy/grant-app-user.sh`. The audit tables become append-only for the service.
 7. **Start.** `systemctl enable --now iam`; `curl localhost:9000/health` shows `UP`. Install `iam-partitions.service/.timer` (owner env file) for the audit partitions.

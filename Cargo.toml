@@ -37,5 +37,5 @@ regex = "1"
 tempfile = "3"
 iam-core = { path = "crates/iam-core" }
 iam-client = { path = "crates/iam-client" }
-# The logging framework lives in its own repository, next to this one (same as the chess platform).
-logbook = { path = "../logbook" }
+# The logging framework lives in its own repository, next to this one (same as ChessPlatform).
+logbook = { path = "../LogBook" }

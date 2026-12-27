@@ -7,7 +7,7 @@
 # calls chess with the token, tries to break the rules, and finally proves that the two databases cannot read each other.
 # It prints PASS / FAIL for each check and exits with the number of failures. Nothing is left running.
 #
-# Needs: the two projects side by side with logbook (see the README), `cargo`, `curl`, `python3`, `mysql`, a local MySQL with the
+# Needs: the two projects side by side with LogBook (see the README), `cargo`, `curl`, `python3`, `mysql`, a local MySQL with the
 # development databases and users from each project's .env.local (created already by the setup in this repository's README).
 set -uo pipefail
 

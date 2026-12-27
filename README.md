@@ -5,7 +5,7 @@ application and with which roles). Every application, chess first, keeps **its o
 this?". The IAM never sees an application's data, and an application never touches the IAM's database.
 
 This is the Rust conversion of the Java project in `../IAM` (kept as the reference), extended with the sign-in and token parts the Java
-project had only designed. It uses the `logbook` logging framework (`../logbook`) like chess does.
+project had only designed. It uses the LogBook logging framework (`../LogBook`) like chess does.
 
 ```
 browser ──► nginx :443 ──► login.example.com ─► IAM  127.0.0.1:9000 ─► MySQL database "iam"      (the people)
@@ -28,7 +28,7 @@ the two back-end calls). **[docs/TESTING.md](docs/TESTING.md)** has the steps to
 | Tokens | ES256 JWT (`at+jwt`), one audience per application, **no roles / e-mail in the token**; signing keys encrypted at rest (AES-256-GCM, key outside the database), published before they sign, rotated and retired by a job |
 | Authorization | roles and permissions **per application** (the database refuses cross-application mixing), groups, explicit role inheritance, time-boxed grants, tenants, object-level grants, application-access gate, `authz_version` / `policy_epoch` for cache validation |
 | API for adapters | `POST /api/iam/v1/token/introspect` (validity + identity + permissions in one call), `/authorization/context`, `/authorization/check` (bulk). The IAM derives the application from the caller: asking about another application is a 403 |
-| Operations | `iam-server` CLI (apps, clients, users, roles, access, keys, partitions, `setup-chess`), background jobs (key rotation, sweeps, partitions), four log files through `logbook`, health endpoint |
+| Operations | `iam-server` CLI (apps, clients, users, roles, access, keys, partitions, `setup-chess`), background jobs (key rotation, sweeps, partitions), four log files through LogBook, health endpoint |
 | Client library | [`iam-client`](crates/iam-client): what an application uses to verify tokens (JWKS cache, pinned algorithm, stale-if-error, circuit breaker, fail closed). Chess's adapter is built on it |
 
 ~330 automated tests in this repository (iam-client 87, iam-core 23, iam-server 40 unit + 98 accounts + 71 protocol / HTTP / sign-in /
@@ -59,7 +59,7 @@ crates/iam-server    the service
 docs/CONTRACT.md     the interface for applications      docs/TESTING.md   how to test it     docs/DEPLOY.md   one machine
 deploy/  scripts/
 ```
-Build needs `iam-rs/`, `logbook/` and (to run chess against it) `chess-platform-rs/` **side by side** in one folder.
+Build needs `IAM/`, `LogBook/` and (to run chess against it) `ChessPlatform/` **side by side** in one folder.
 
 ## Run it (development)
 

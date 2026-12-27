@@ -7,10 +7,13 @@ After=mysql.service
 
 [Service]
 Type=oneshot
+# like every command it writes log files; IAM_LOG_DIR in the environment file overrides this
+Environment=IAM_LOG_DIR=/var/log/iam
 User=iam
 EnvironmentFile=/etc/iam/iam-owner.env
 ExecStart=/opt/iam/iam-server partitions
 NoNewPrivileges=true
 ProtectSystem=strict
+ReadWritePaths=/var/log/iam
 ProtectHome=true
 PrivateTmp=true

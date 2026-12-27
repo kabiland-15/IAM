@@ -1,14 +1,14 @@
 # How to test the whole configuration
 
-Three levels, from quick to real. All commands are run from `iam-rs/` unless said otherwise. The two projects and `logbook` must sit
-side by side (`~/Desktop/Projects/iam-rs`, `chess-platform-rs`, `logbook`).
+Three levels, from quick to real. All commands are run from `IAM/` unless said otherwise. The two projects and `LogBook` must sit
+side by side (`~/Desktop/Projects/IAM`, `ChessPlatform`, `LogBook`).
 
 ## 1. The automated tests (about 2 minutes)
 
 ```bash
 set -a; source .env.local; set +a          # gives the tests a MySQL (IAM_TEST_DATABASE_URL); without it they SKIP, loudly
 cargo test --workspace                      # ~330 tests: iam-core, iam-client, iam-server (accounts, OAuth flow, HTTP, sign-in, keys, authz, CLI, schema)
-cd ../chess-platform-rs && set -a && source .env.local && set +a && cargo test --workspace     # chess incl. the adapter (318 tests)
+cd ../ChessPlatform && set -a && source .env.local && set +a && cargo test --workspace     # chess incl. the adapter (318 tests)
 ```
 Each database test makes its own throw-away schema `iam_test_<random>` and drops it. The `iam_app` account can touch only `iam_dev` and
 `iam_test_*`: it cannot see any other database on this MySQL server.
@@ -48,7 +48,7 @@ printf 'a long passphrase here\n' | cargo run -p iam-server -- user create --ema
 cargo run -p iam-server                                                              # http://localhost:9000
 
 # terminal 2: chess, with the settings from setup-chess (CHESS_AUTH=iam, CHESS_IAM_ISSUER=http://localhost:9000, ...)
-cd ../chess-platform-rs && set -a && source .env.local && set +a
+cd ../ChessPlatform && set -a && source .env.local && set +a
 export CHESS_AUTH=iam CHESS_IAM_ISSUER=http://localhost:9000 CHESS_IAM_AUDIENCE=chess CHESS_IAM_CLIENT_ID=chess-web
 ./run.sh                                                                             # http://localhost:8080
 ```
@@ -68,7 +68,7 @@ Then, in a browser:
 
 ```bash
 # as the chess account: the IAM database is off limits;  as the IAM account: the chess database is
-set -a; source ../chess-platform-rs/.env.local; set +a
+set -a; source ../ChessPlatform/.env.local; set +a
 python3 - <<'PY'
 import os, urllib.parse as u
 x = u.urlparse(os.environ["CHESS_DATABASE_URL"]); print(x.username, x.password, x.path[1:])

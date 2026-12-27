@@ -1,4 +1,4 @@
-//! The four logs, through the `logbook` framework (its own repository, next to this one): `iam-access.log`, `iam-app.log`,
+//! The four logs, through the LogBook framework (its own repository, next to this one): `iam-access.log`, `iam-app.log`,
 //! `iam-jobs.log`, `iam-engine.log` (unused here), every line stamped `ISO-time LEVEL CATEGORY rid=.. component - message`.
 //! The console shows the app and jobs logs; the per-request lines stay in their file.
 
