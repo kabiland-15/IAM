@@ -13,6 +13,7 @@ pub mod audit;
 pub mod cli;
 pub mod config;
 pub mod db;
+pub mod federation;
 pub mod hasher;
 pub mod http;
 pub mod jobs;

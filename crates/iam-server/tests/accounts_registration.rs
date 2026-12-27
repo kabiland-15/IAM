@@ -46,16 +46,12 @@ async fn registration_creates_a_pending_account_and_mails_a_verification_link() 
     );
 
     let mail = env.latest_mail(&email).await;
-    assert_eq!(mail.subject, "Confirm your e-mail address");
-    assert!(
-        mail.text
-            .contains("https://iam.test.example/verify-email?token="),
-        "{}",
-        mail.text
-    );
+    assert_eq!(mail.subject, "Your confirmation code");
+    assert_eq!(code_in(&mail).len(), 6);
+    assert!(!mail.text.contains("http"), "{}", mail.text);
     assert!(mail.text.contains("Hello Ada"));
     assert!(
-        mail.text.contains("24 hours"),
+        mail.text.contains("10 minutes"),
         "the lifetime comes from configuration"
     );
 }
@@ -65,7 +61,8 @@ async fn the_password_is_stored_only_as_argon2id_and_tokens_only_as_digests_and_
  {
     let env = env!();
     let email = unique_email();
-    env.accounts
+    let token = env
+        .accounts
         .register(env.request(&email, PW), &env.ctx())
         .await
         .unwrap();
@@ -75,7 +72,7 @@ async fn the_password_is_stored_only_as_argon2id_and_tokens_only_as_digests_and_
     assert!(stored.starts_with("$argon2id$v=19$") && !stored.contains(PW));
     assert!(env.platform.hasher.verify(PW, &stored).await.unwrap());
 
-    let token = token_in(&env.latest_mail(&email).await);
+    env.deliver().await;
     let token_hash: String = env
         .text(
             "SELECT token_hash FROM iam_email_verifications WHERE user_id = ?",
@@ -106,7 +103,7 @@ async fn an_undelivered_outbox_payload_is_ciphertext_bound_to_its_destination() 
     .await
     .unwrap();
     let as_text = String::from_utf8_lossy(&payload);
-    for visible in ["verify-email", "token=", "Confirm your e-mail", "Lovelace"] {
+    for visible in ["code is", "confirmation", "Hello", "Lovelace"] {
         assert!(
             !as_text.contains(visible),
             "{visible} is readable in the ciphertext"
@@ -127,13 +124,8 @@ async fn an_undelivered_outbox_payload_is_ciphertext_bound_to_its_destination() 
         .open("test-kek", &payload, format!("EMAIL:{email}").as_bytes())
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&plain).unwrap();
-    assert_eq!(json["subject"], "Confirm your e-mail address");
-    assert!(
-        json["text"]
-            .as_str()
-            .unwrap()
-            .contains("verify-email?token=")
-    );
+    assert_eq!(json["subject"], "Your confirmation code");
+    assert!(json["text"].as_str().unwrap().contains("code is: "));
     assert!(
         env.platform
             .keyring
@@ -222,17 +214,8 @@ async fn validation_failures_do_not_depend_on_whether_the_address_exists() {
 async fn re_registering_a_pending_address_replaces_the_earlier_credential_and_kills_the_old_link() {
     let env = env!();
     let email = unique_email();
-    env.accounts
-        .register(env.request(&email, PW), &env.ctx())
-        .await
-        .unwrap();
-    let old_token = token_in(&env.latest_mail(&email).await);
-
-    env.accounts
-        .register(env.request(&email, PW2), &env.ctx())
-        .await
-        .unwrap();
-    let new_token = token_in(&env.latest_mail(&email).await);
+    let (old_challenge, old_code) = env.registered(&email, PW).await;
+    let (new_challenge, new_code) = env.registered(&email, PW2).await;
 
     assert_eq!(
         env.count(
@@ -242,24 +225,21 @@ async fn re_registering_a_pending_address_replaces_the_earlier_credential_and_ki
         .await,
         1
     );
-    assert_ne!(new_token, old_token);
     assert!(matches!(
-        env.accounts.verify_email(&old_token, PW2, &env.ctx()).await,
-        Err(AccountError::InvalidToken)
-    ));
-    assert!(
-        matches!(
-            env.accounts.verify_email(&new_token, PW, &env.ctx()).await,
-            Err(AccountError::InvalidToken)
-        ),
-        "the earlier password no longer works"
-    );
-    assert_eq!(
         env.accounts
-            .verify_email(&new_token, PW2, &env.ctx())
-            .await
-            .unwrap(),
-        env.user(&email).await.subject
+            .verify_email_code(&old_challenge, &old_code, &env.ctx())
+            .await,
+        Err(AccountError::InvalidCode)
+    ));
+    let user = env
+        .accounts
+        .verify_email_code(&new_challenge, &new_code, &env.ctx())
+        .await
+        .unwrap();
+    assert_eq!(user.subject, env.user(&email).await.subject);
+    assert!(
+        env.password_matches(user.user_id, PW2).await,
+        "the latest password wins"
     );
 }
 
@@ -440,10 +420,11 @@ async fn concurrent_registrations_of_the_same_address_create_exactly_one_account
             accounts.register(req, &ctx).await
         }));
     }
+    let mut challenges = Vec::new();
     for t in tasks {
-        t.await.unwrap().expect(
+        challenges.push(t.await.unwrap().expect(
             "the loser of the race takes the 'exists' or 'resent' path; nobody sees an error",
-        );
+        ));
     }
     assert_eq!(
         env.count(
@@ -462,7 +443,7 @@ async fn concurrent_registrations_of_the_same_address_create_exactly_one_account
         .await,
         1
     );
-    assert_eq!(env.count("SELECT COUNT(*) FROM iam_email_verifications WHERE user_id = ? AND consumed_at IS NULL AND expires_at > NOW(6)", &[&uid.to_string()]).await, 1, "exactly one live link remains");
+    assert_eq!(env.count("SELECT COUNT(*) FROM iam_email_verifications WHERE user_id = ? AND consumed_at IS NULL AND expires_at > NOW(6)", &[&uid.to_string()]).await, 1, "exactly one live code remains");
     assert_eq!(
         env.count(
             "SELECT COUNT(*) FROM iam_authentication_events WHERE event_type = 'REGISTRATION'",
@@ -473,11 +454,18 @@ async fn concurrent_registrations_of_the_same_address_create_exactly_one_account
         "every attempt is audited"
     );
     // whichever submission won, the newest link works with the (identical) password
-    let token = token_in(&env.latest_mail(&email).await);
-    env.accounts
-        .verify_email(&token, PW, &env.ctx())
-        .await
-        .unwrap();
+    // whichever submission won, its challenge and the newest code activate the account
+    let code = code_in(&env.latest_mail(&email).await);
+    let mut activated = 0;
+    for challenge in challenges {
+        activated += u32::from(
+            env.accounts
+                .verify_email_code(&challenge, &code, &env.ctx())
+                .await
+                .is_ok(),
+        );
+    }
+    assert_eq!(activated, 1);
 }
 
 #[tokio::test]

@@ -6,3 +6,5 @@ logs/
 .DS_Store
 .iam-dev-keys
 /.iam-dev/
+# who may use /admin (personal addresses); see deploy/admin-users.example.json
+/admin-users.json

@@ -87,6 +87,10 @@ pub struct AuthenticatedUser {
 pub enum LoginError {
     /// Wrong credentials, for whatever reason. Never says which.
     Invalid,
+    /// The password is right but the e-mail address was never confirmed: the person is taken to the code page.
+    Unverified {
+        user_id: u64,
+    },
     RateLimited {
         retry_after_seconds: u64,
     },
@@ -211,7 +215,8 @@ impl Login {
         };
         let who = |e: AuthEvent| e.user(user.id, &user.subject);
 
-        if user.status != "ACTIVE" {
+        // an unconfirmed account takes the same path, and learns it is unconfirmed only with the right password
+        if user.status != "ACTIVE" && user.status != "PENDING_VERIFICATION" {
             self.platform
                 .hasher
                 .verify_dummy(a.password)
@@ -251,6 +256,14 @@ impl Login {
                 .authentication(who(event(Outcome::Failure).reason("bad_password")))
                 .await;
             return Err(LoginError::Invalid);
+        }
+
+        if user.status == "PENDING_VERIFICATION" {
+            self.platform
+                .audit
+                .authentication(who(event(Outcome::Failure).reason("not_verified")))
+                .await;
+            return Err(LoginError::Unverified { user_id: user.id });
         }
 
         // success: reset the counters, upgrade the hash if the policy got stronger, remember the sign-in

@@ -22,7 +22,7 @@ the two back-end calls). **[docs/TESTING.md](docs/TESTING.md)** has the steps to
 
 | | |
 |---|---|
-| Accounts | registration (enumeration-safe), e-mail verification (needs the registration password: blocks pre-registration takeover), password reset / invitation, change with history, profile + configurable attributes, suspend / deactivate / delete (tombstone), mail outbox (encrypted, retried) |
+| Accounts | registration (enumeration-safe), e-mail confirmed by a six-digit code (10 minutes, 5 guesses, usable only in the browser that asked: blocks pre-registration takeover), sign-in with Google (never merged silently into an existing account), single sign-on to every application unless it is restricted, password reset / invitation, change with history, profile + configurable attributes, suspend / deactivate / delete (tombstone), mail outbox (encrypted, retried) |
 | Sign-in | Argon2id (bounded concurrency), generic failures with equal work, per-address and per-identifier throttling, 5-failure account lock-out that grows, CSRF on every form, host-only `HttpOnly` / `Secure` / `SameSite` cookie, server-side sessions with idle, absolute and concurrency limits, "sign out everywhere" |
 | OAuth 2.0 / OIDC | Authorization Code + **PKCE (S256 only)**, exact redirect-URI match (never redirects to an unregistered one), one-time codes with replay detection, **refresh rotation with reuse detection**, `client_credentials` for back ends, revocation, introspection, UserInfo, RP-initiated logout, discovery, JWKS, CORS for registered origins |
 | Tokens | ES256 JWT (`at+jwt`), one audience per application, **no roles / e-mail in the token**; signing keys encrypted at rest (AES-256-GCM, key outside the database), published before they sign, rotated and retired by a job |
@@ -37,8 +37,8 @@ Chess's own suite (318 tests) passes with the adapter.
 
 ## What is NOT built (be aware before exposing it)
 
-* **No multi-factor sign-in** and **no Google / social login** (designed in the Java docs, not written). An application that requires MFA is refused.
-* **No admin REST API and no admin UI.** Administration is the CLI, on the IAM machine. Third-party applications (consent screen) are not supported: only first-party clients can be registered.
+* **No multi-factor sign-in** and **Google is the only external sign-in** (never tried against Google itself). An application that requires MFA is refused.
+* **No admin REST API, and the admin page is small.** `/admin` adds applications and sets who may use them; everything else (users, roles, secrets) is the CLI, on the IAM machine. It has no second factor: whoever controls an administrator's account or mailbox controls it. Third-party applications (consent screen) are not supported: only first-party clients can be registered.
 * **No back-channel / front-channel logout fan-out.** Sign-out ends the IAM session and refresh tokens at once, other applications' access tokens stop at their next live check or within their 5-minute life.
 * **The OAuth endpoints are written here**, on vetted crates (`ring`, `jsonwebtoken`, `argon2`, `aes-gcm`, `sha2`), because Rust has no equivalent of Spring Authorization Server. They are tested against replay, rotation races, PKCE, redirect and audience attacks, but **have had no independent security review and no conformance suite**. Get one before putting it on the internet.
 * Throttling is **in memory** (right for one process). With several IAM instances put it in Redis; sessions, tokens and keys are already shared through MySQL.
@@ -74,12 +74,26 @@ cargo run -p iam-server                      # http://localhost:9000  (mail link
 Development keys are created in `.iam-dev-keys` (mode 0600) the first time. A service on a public address refuses to start without
 `IAM_KEK` / `IAM_HMAC_KEY` and https and real SMTP. Every setting is explained in [deploy/iam.env.example](deploy/iam.env.example).
 
+## Administration and who may use what
+
+`/admin` adds an application to the single sign-on, changes its return addresses, and allows or blocks a person. Only the accounts
+listed in `admin-users.json` (or `IAM_ADMIN_USERS_FILE`) can open it; everyone else gets "Not found". The file is a list of
+`{"email", "name"}`, read at every request. The verified e-mail address is what protects the page; `name`, if given, must also be a word
+of the account's name. Start from [deploy/admin-users.example.json](deploy/admin-users.example.json).
+
+| Wanted | On `/admin` | Command line |
+|---|---|---|
+| Everyone who signs in may use the app | Open to everyone | `app access --app K --open` |
+| Only chosen people | Allow only chosen people, then Allow | `app access --app K --restricted`, `access grant` |
+| Everyone except one person | Block | `access block` |
+| Undo a grant or block | Default | `access reset` |
+
 ## Settings (`IAM_*`)
 
 `IAM_DATABASE_URL` (required), `IAM_ISSUER`, `IAM_BIND_ADDRESS`, `IAM_PORT`, `IAM_PUBLIC_FACING`, `IAM_KEK`, `IAM_KEK_ID`, `IAM_HMAC_KEY`,
 `IAM_MAIL` (`log`/`smtp`/`off`), `IAM_SMTP_URL`, `IAM_MAIL_FROM`, `IAM_SESSION_IDLE_SECONDS`, `IAM_SESSION_ABSOLUTE_SECONDS`,
 `IAM_MAX_SESSIONS_PER_USER`, `IAM_KEY_ROTATION_DAYS`, `IAM_ARGON2_*`, `IAM_PARTITION_JOB`, `IAM_RETENTION_*_MONTHS`, `IAM_LOG_DIR`,
-`IAM_LOG_CONSOLE`, `IAM_DB_MIGRATE`, `IAM_DB_MAX_CONNECTIONS`. `iam-server help` lists the commands.
+`IAM_LOG_CONSOLE`, `IAM_ADMIN_USERS_FILE`, `IAM_DB_MIGRATE`, `IAM_DB_MAX_CONNECTIONS`. `iam-server help` lists the commands.
 
 ## Differences from the Java project (on purpose)
 

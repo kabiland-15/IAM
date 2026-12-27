@@ -45,7 +45,6 @@ set -a; source .env.local; set +a
 cargo run -p iam-server -- migrate
 cargo run -p iam-server -- setup-chess --chess-origin http://localhost:8080      # prints CHESS_* settings. Copy them.
 printf 'a long passphrase here\n' | cargo run -p iam-server -- user create --email you@example.com --name "Your Name" --password-stdin
-cargo run -p iam-server -- access grant --user you@example.com --app chess
 cargo run -p iam-server                                                              # http://localhost:9000
 
 # terminal 2: chess, with the settings from setup-chess (CHESS_AUTH=iam, CHESS_IAM_ISSUER=http://localhost:9000, ...)
@@ -58,12 +57,11 @@ Then, in a browser:
 1. Open http://localhost:8080. The board shows **Sign in**. Click it: you land on the IAM's page (`localhost:9000/login`), not a chess page.
 2. Sign in as `you@example.com`. You come back to the board, signed in, with your name. Start a game.
 3. **Single sign-on:** open http://localhost:9000/account in the same browser: you are already signed in, and it lists this session.
-4. **Access:** register a second person and do NOT grant access: sign in as them from the board: the IAM sends the board back with
-   `error=access_denied`. Grant (`access grant`), try again: it works. `access revoke` and reload: they are signed out of chess within seconds
-   if chess runs with `CHESS_IAM_INTROSPECT=always` (and within 5 minutes otherwise).
+4. **Single sign-on:** register a second person and sign in as them from the board: they get in with no access grant. To limit an
+   application to chosen people: `app access --app chess --restricted`, then `access grant`; `--open` undoes it.
 5. **Sign out** on the board: you are sent to the IAM and back; http://localhost:9000/account now asks you to sign in again.
-6. **Registration by mail:** open http://localhost:9000/register, register, then read the confirmation link from `logs/iam-mail-dev.log`
-   (development mail goes to that file). The page asks for the password you chose, then you can sign in.
+6. **Registration:** open http://localhost:9000/register and register. The page asks for a six-digit code: read it from
+   `logs/iam-mail-dev.log` (development mail goes to that file). The code works for 10 minutes, allows five guesses, and signs you in.
 7. **Wrong passwords:** five wrong passwords lock the account for a minute; the page never says whether the address exists.
 
 ## 4. Check that the data really is separate
@@ -90,3 +88,15 @@ chess table exists in the IAM's, and that chess's `games.owner` holds only the I
 nginx and systemd files; the least-privilege MySQL account (check with `deploy/grant-app-user.sh` on a scratch database: the app account must be able to
 INSERT and SELECT but not UPDATE / DELETE the audit tables, and not DROP or ALTER anything); real SMTP delivery; a real browser on https;
 load; an independent security review of the OAuth endpoints.
+
+## The admin page
+
+With `admin-users.json` in the folder the server starts in, register the listed address (the code is in `logs/iam-mail-dev.log`), using a
+name that contains the listed name, then open <http://localhost:9000/admin>. Another account gets "Not found" there.
+
+## Google sign-in
+
+Needs an OAuth client of your own: Google Cloud console > APIs & Services > Credentials > OAuth client ID, type "Web application",
+authorised redirect URI `http://localhost:9000/login/google/callback` (on a domain: `https://login.example.com/login/google/callback`).
+Set `IAM_GOOGLE_CLIENT_ID` and `IAM_GOOGLE_CLIENT_SECRET` and restart: the sign-in page shows **Continue with Google**. An address that
+already has an account is linked only after a code mailed to it. The automated tests use a stand-in, not Google itself.

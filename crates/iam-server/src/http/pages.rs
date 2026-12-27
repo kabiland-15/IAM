@@ -3,7 +3,7 @@
 //! Every form POST carries a CSRF value (double-submit cookie) and answers the same way whether or not an address exists.
 
 use axum::Extension;
-use axum::extract::{Form, Query, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -15,7 +15,9 @@ use super::util::{
     self, ClientIp, csrf_for_form, csrf_ok, html as html_response, safe_return, see_other,
     set_cookie,
 };
-use crate::accounts::{AccountError, RegistrationRequest};
+use crate::accounts::{AccountError, FederatedOutcome, RegistrationRequest, VerifiedUser};
+use crate::config::OidcProvider;
+use crate::federation;
 use crate::oauth::login::{Attempt, LoginError};
 use crate::oauth::session::Session;
 
@@ -72,6 +74,87 @@ pub struct ReturnQuery {
     r#return: Option<String>,
 }
 
+fn login_html(
+    state: &AppState,
+    csrf: &str,
+    ret: Option<&str>,
+    email: &str,
+    message: Option<&str>,
+) -> String {
+    let providers: Vec<(&str, &str)> = state
+        .platform
+        .config
+        .providers
+        .iter()
+        .map(|p| (p.key, p.name))
+        .collect();
+    html::login_form(csrf, ret, email, message, &providers)
+}
+
+/// Starts the person's IAM session (the thing that signs them in to every application) and sends them where they were going.
+async fn start_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    ip: &ClientIp,
+    user: VerifiedUser,
+    method: &str,
+    amr: &str,
+    ret: Option<&str>,
+) -> Response {
+    crate::logging::identified(&user.subject, user.name.as_deref());
+    // a fresh session id at every sign-in (session fixation); a previous one in this browser ends
+    if let Some(old) = current_session(state, headers).await {
+        let _ = state
+            .sessions
+            .end(&old.sid, "LOGGED_OUT", "REPLACED", Some(&old.subject))
+            .await;
+    }
+    let ctx = util::request_context(ip, headers);
+    let created = state
+        .sessions
+        .create(
+            user.user_id,
+            &user.subject,
+            user.name.clone(),
+            user.tenant_id,
+            method,
+            amr,
+            ip.0.as_deref(),
+            ctx.user_agent.as_deref(),
+        )
+        .await;
+    let Ok((cookie, _session)) = created else {
+        return problem("/login");
+    };
+    let config = &state.platform.config;
+    let max_age = config.session_absolute.num_seconds();
+    let mut r = see_other(ret.unwrap_or("/account"));
+    r.headers_mut().append(
+        SET_COOKIE,
+        set_cookie(
+            util::session_cookie_name(config),
+            &cookie,
+            Some(max_age),
+            config,
+            "Lax",
+        ),
+    );
+    r
+}
+
+fn problem(back: &str) -> Response {
+    html_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        simple(
+            "Something went wrong",
+            "error",
+            "A temporary problem. Please try again.",
+            Some((back, "Back")),
+        ),
+        None,
+    )
+}
+
 pub async fn login_page(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -82,7 +165,7 @@ pub async fn login_page(
         return see_other(r); // already signed in: carry straight on (this is SSO for a person who opened the sign-in page directly)
     }
     form_page(&state, &headers, StatusCode::OK, |csrf| {
-        html::login_form(csrf, ret.as_deref(), "", None)
+        login_html(&state, csrf, ret.as_deref(), "", None)
     })
 }
 
@@ -103,7 +186,7 @@ pub async fn login_submit(
     let ret = f.r#return.as_deref().and_then(safe_return);
     if !csrf_ok(&headers, &f.csrf, &state.platform.config) {
         return form_page(&state, &headers, StatusCode::FORBIDDEN, |csrf| {
-            html::login_form(csrf, ret.as_deref(), &f.email, Some(BAD_CSRF))
+            login_html(&state, csrf, ret.as_deref(), &f.email, Some(BAD_CSRF))
         });
     }
     let ctx = util::request_context(&ip, &headers);
@@ -116,56 +199,42 @@ pub async fn login_submit(
     };
     match state.login.authenticate(attempt).await {
         Ok(user) => {
-            crate::logging::identified(&user.subject, user.name.as_deref());
-            // a fresh session id at every sign-in (session fixation); a previous one in this browser ends
-            if let Some(old) = current_session(&state, &headers).await {
-                let _ = state
-                    .sessions
-                    .end(&old.sid, "LOGGED_OUT", "REPLACED", Some(&old.subject))
-                    .await;
-            }
-            let created = state
-                .sessions
-                .create(
-                    user.user_id,
-                    &user.subject,
-                    user.name.clone(),
-                    user.tenant_id,
-                    "PASSWORD",
-                    "pwd",
-                    ip.0.as_deref(),
-                    ctx.user_agent.as_deref(),
-                )
-                .await;
-            let Ok((cookie, _session)) = created else {
-                return html_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    simple(
-                        "Something went wrong",
-                        "error",
-                        "A temporary problem. Please try again.",
-                        Some(("/login", "Back")),
-                    ),
-                    None,
-                );
+            let user = VerifiedUser {
+                user_id: user.user_id,
+                subject: user.subject,
+                name: user.name,
+                tenant_id: user.tenant_id,
             };
-            let config = &state.platform.config;
-            let max_age = config.session_absolute.num_seconds();
-            let mut r = see_other(ret.as_deref().unwrap_or("/account"));
-            r.headers_mut().append(
-                SET_COOKIE,
-                set_cookie(
-                    util::session_cookie_name(config),
-                    &cookie,
-                    Some(max_age),
-                    config,
-                    "Lax",
+            start_session(
+                &state,
+                &headers,
+                &ip,
+                user,
+                "PASSWORD",
+                "pwd",
+                ret.as_deref(),
+            )
+            .await
+        }
+        Err(LoginError::Unverified { user_id }) => {
+            match state.accounts.restart_verification(user_id, &ctx).await {
+                Ok(challenge) => verify_code_page(
+                    &state,
+                    &headers,
+                    StatusCode::OK,
+                    &challenge,
+                    ret.as_deref(),
+                    None,
                 ),
-            );
-            r
+                Err(e) => {
+                    tracing::error!("could not send a confirmation code: {e}");
+                    problem("/login")
+                }
+            }
         }
         Err(LoginError::Invalid) => form_page(&state, &headers, StatusCode::UNAUTHORIZED, |csrf| {
-            html::login_form(
+            login_html(
+                &state,
                 csrf,
                 ret.as_deref(),
                 &f.email,
@@ -177,7 +246,8 @@ pub async fn login_submit(
         }) => {
             let minutes = retry_after_seconds.div_ceil(60);
             let mut r = form_page(&state, &headers, StatusCode::TOO_MANY_REQUESTS, |csrf| {
-                html::login_form(
+                login_html(
+                    &state,
                     csrf,
                     ret.as_deref(),
                     &f.email,
@@ -193,7 +263,8 @@ pub async fn login_submit(
         }
         Err(LoginError::Busy) => {
             form_page(&state, &headers, StatusCode::SERVICE_UNAVAILABLE, |csrf| {
-                html::login_form(
+                login_html(
+                    &state,
                     csrf,
                     ret.as_deref(),
                     &f.email,
@@ -222,6 +293,7 @@ fn register_form(
     given: &str,
     family: &str,
     email: &str,
+    ret: Option<&str>,
 ) -> String {
     let mut b = String::from("<h1>Create an account</h1>");
     if let Some(m) = message {
@@ -229,6 +301,9 @@ fn register_form(
     }
     b.push_str("<form method=\"post\" action=\"/register\">");
     b.push_str(&hidden("csrf", csrf));
+    if let Some(r) = ret {
+        b.push_str(&hidden("return", r));
+    }
     b.push_str(&field(
         "First name",
         "given_name",
@@ -255,9 +330,14 @@ fn register_form(
     page("Create an account", &b)
 }
 
-pub async fn register_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn register_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ReturnQuery>,
+) -> Response {
+    let ret = q.r#return.as_deref().and_then(safe_return);
     form_page(&state, &headers, StatusCode::OK, |csrf| {
-        register_form(csrf, None, "", "", "")
+        register_form(csrf, None, "", "", "", ret.as_deref())
     })
 }
 
@@ -268,6 +348,7 @@ pub struct RegisterForm {
     email: String,
     password: String,
     csrf: String,
+    r#return: Option<String>,
 }
 
 pub async fn register_submit(
@@ -276,6 +357,7 @@ pub async fn register_submit(
     headers: HeaderMap,
     Form(f): Form<RegisterForm>,
 ) -> Response {
+    let ret = f.r#return.as_deref().and_then(safe_return);
     if !csrf_ok(&headers, &f.csrf, &state.platform.config) {
         return form_page(&state, &headers, StatusCode::FORBIDDEN, |csrf| {
             register_form(
@@ -284,6 +366,7 @@ pub async fn register_submit(
                 &f.given_name,
                 &f.family_name,
                 &f.email,
+                ret.as_deref(),
             )
         });
     }
@@ -301,14 +384,12 @@ pub async fn register_submit(
         .await
     {
         // The same page for a new address, an existing one and a suspended one: whoever owns the address learns the truth by mail.
-        Ok(()) => html_response(
+        Ok(challenge) => verify_code_page(
+            &state,
+            &headers,
             StatusCode::OK,
-            simple(
-                "Check your e-mail",
-                "ok",
-                "If this address can be registered, we have sent a message with a link to confirm it. The link works for 24 hours.",
-                Some(("/login", "Back to sign in")),
-            ),
+            &challenge,
+            ret.as_deref(),
             None,
         ),
         Err(AccountError::Validation(v)) => {
@@ -319,6 +400,7 @@ pub async fn register_submit(
                     &f.given_name,
                     &f.family_name,
                     &f.email,
+                    ret.as_deref(),
                 )
             })
         }
@@ -330,6 +412,7 @@ pub async fn register_submit(
                     &f.given_name,
                     &f.family_name,
                     &f.email,
+                    ret.as_deref(),
                 )
             })
         }
@@ -351,95 +434,305 @@ pub async fn register_submit(
 
 // ------------------------------------------------------------------------------------------------ verify the address
 
-#[derive(Deserialize)]
-pub struct TokenQuery {
-    token: Option<String>,
-}
-
-fn verify_form(csrf: &str, token: &str, message: Option<&str>) -> String {
-    let mut b = String::from(
-        "<h1>Confirm your e-mail address</h1><p class=\"muted\">Enter the password you chose when you registered.</p>",
-    );
-    if let Some(m) = message {
-        b.push_str(&notice("error", m));
-    }
-    b.push_str("<form method=\"post\" action=\"/verify-email\">");
-    b.push_str(&hidden("csrf", csrf));
-    b.push_str(&hidden("token", token));
-    b.push_str(&field(
-        "Password",
-        "password",
-        "password",
-        "current-password",
-        "",
-    ));
-    b.push_str("<button type=\"submit\">Confirm</button></form><p class=\"links\"><a href=\"/forgot-password\">I do not remember it</a></p>");
-    page("Confirm your e-mail address", &b)
-}
-
-pub async fn verify_page(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQuery>,
+fn verify_code_page(
+    state: &AppState,
+    headers: &HeaderMap,
+    status: StatusCode,
+    challenge: &str,
+    ret: Option<&str>,
+    message: Option<(&str, &str)>,
 ) -> Response {
-    let token = q.token.unwrap_or_default();
-    form_page(&state, &headers, StatusCode::OK, |csrf| {
-        verify_form(csrf, &token, None)
+    form_page(state, headers, status, |csrf| {
+        html::code_form(
+            csrf,
+            "/verify-email",
+            challenge,
+            ret,
+            message,
+            Some("/verify-email/resend"),
+        )
     })
 }
 
+/// The code page only makes sense right after registering or signing in.
+pub async fn verify_page() -> Response {
+    see_other("/register")
+}
+
 #[derive(Deserialize)]
-pub struct VerifyForm {
-    token: String,
-    password: String,
+pub struct CodeForm {
+    #[serde(default)]
+    challenge: String,
+    #[serde(default)]
+    code: String,
     csrf: String,
+    r#return: Option<String>,
 }
 
 pub async fn verify_submit(
     State(state): State<AppState>,
     Extension(ip): Extension<ClientIp>,
     headers: HeaderMap,
-    Form(f): Form<VerifyForm>,
+    Form(f): Form<CodeForm>,
 ) -> Response {
+    let ret = f.r#return.as_deref().and_then(safe_return);
+    let again = |status, message| {
+        verify_code_page(
+            &state,
+            &headers,
+            status,
+            &f.challenge,
+            ret.as_deref(),
+            Some(("error", message)),
+        )
+    };
     if !csrf_ok(&headers, &f.csrf, &state.platform.config) {
-        return form_page(&state, &headers, StatusCode::FORBIDDEN, |csrf| {
-            verify_form(csrf, &f.token, Some(BAD_CSRF))
-        });
+        return again(StatusCode::FORBIDDEN, BAD_CSRF);
+    }
+    let ctx = util::request_context(&ip, &headers);
+    match state
+        .accounts
+        .verify_email_code(&f.challenge, &f.code, &ctx)
+        .await
+    {
+        // the browser proved both halves (it registered or knew the password, and it has the mailbox): sign it in
+        Ok(user) => {
+            start_session(
+                &state,
+                &headers,
+                &ip,
+                user,
+                "PASSWORD",
+                "pwd otp",
+                ret.as_deref(),
+            )
+            .await
+        }
+        Err(AccountError::InvalidCode) => again(
+            StatusCode::BAD_REQUEST,
+            "That code is wrong or has expired. After five wrong tries, ask for a new one.",
+        ),
+        Err(e) => {
+            tracing::error!("code verification failed: {e}");
+            problem("/register")
+        }
+    }
+}
+
+pub async fn resend_submit(
+    State(state): State<AppState>,
+    Extension(ip): Extension<ClientIp>,
+    headers: HeaderMap,
+    Form(f): Form<CodeForm>,
+) -> Response {
+    let ret = f.r#return.as_deref().and_then(safe_return);
+    let show = |status, kind, message| {
+        verify_code_page(
+            &state,
+            &headers,
+            status,
+            &f.challenge,
+            ret.as_deref(),
+            Some((kind, message)),
+        )
+    };
+    if !csrf_ok(&headers, &f.csrf, &state.platform.config) {
+        return show(StatusCode::FORBIDDEN, "error", BAD_CSRF);
     }
     match state
         .accounts
-        .verify_email(&f.token, &f.password, &util::request_context(&ip, &headers))
+        .resend_code(&f.challenge, &util::request_context(&ip, &headers))
         .await
     {
-        Ok(_) => html_response(
+        // the same words whether or not anything was sent
+        Ok(()) => show(
             StatusCode::OK,
-            simple(
-                "Your account is active",
-                "ok",
-                "Your e-mail address is confirmed. You can sign in now.",
-                Some(("/login", "Sign in")),
-            ),
-            None,
+            "ok",
+            "If another code can be sent, it is on its way. Wait a minute between requests.",
         ),
-        Err(AccountError::Busy) => {
-            form_page(&state, &headers, StatusCode::SERVICE_UNAVAILABLE, |csrf| {
-                verify_form(
-                    csrf,
-                    &f.token,
-                    Some("The service is busy. Please try again in a moment."),
-                )
+        Err(e) => {
+            tracing::error!("resending a code failed: {e}");
+            problem("/register")
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ sign in with an external provider
+
+const FEDERATION_SECONDS: i64 = 600;
+
+fn federation_cookie_name(state: &AppState) -> &'static str {
+    if state.platform.config.secure_cookies() {
+        "__Host-iam_fed"
+    } else {
+        "iam_fed"
+    }
+}
+
+fn provider_of<'a>(state: &'a AppState, key: &str) -> Option<&'a OidcProvider> {
+    state
+        .platform
+        .config
+        .providers
+        .iter()
+        .find(|p| p.key == key)
+}
+
+fn provider_failed(name: &str, status: StatusCode) -> Response {
+    html_response(
+        status,
+        simple(
+            "Sign-in did not work",
+            "error",
+            &format!(
+                "We could not sign you in with {name}. Please try again, or use your e-mail address."
+            ),
+            Some(("/login", "Back to sign in")),
+        ),
+        None,
+    )
+}
+
+pub async fn provider_start(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Query(q): Query<ReturnQuery>,
+) -> Response {
+    let Some(provider) = provider_of(&state, &key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let ret = q.r#return.as_deref().and_then(safe_return);
+    let start = federation::start(provider, &state.platform.config.issuer, ret.as_deref());
+    let mut r = see_other(&start.redirect_to);
+    r.headers_mut().append(
+        SET_COOKIE,
+        set_cookie(
+            federation_cookie_name(&state),
+            &start.cookie,
+            Some(FEDERATION_SECONDS),
+            &state.platform.config,
+            "Lax",
+        ),
+    );
+    r
+}
+
+#[derive(Deserialize)]
+pub struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+}
+
+pub async fn provider_callback(
+    State(state): State<AppState>,
+    Extension(ip): Extension<ClientIp>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<CallbackQuery>,
+) -> Response {
+    let Some(provider) = provider_of(&state, &key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // the answer must belong to a sign-in THIS browser started
+    let pending = util::get_cookie(&headers, federation_cookie_name(&state))
+        .and_then(|c| federation::Pending::read(&c))
+        .filter(|p| q.state.as_deref() == Some(p.state.as_str()));
+    let (Some(pending), Some(code)) = (pending, q.code.as_deref()) else {
+        return provider_failed(provider.name, StatusCode::BAD_REQUEST);
+    };
+    let ret = pending.return_to.as_deref().and_then(safe_return);
+    let issuer = &state.platform.config.issuer;
+    let profile = match federation::finish(provider, issuer, code, &pending).await {
+        Ok(p) => p,
+        Err(why) => {
+            tracing::warn!("{} sign-in failed: {why}", provider.name);
+            return provider_failed(provider.name, StatusCode::BAD_GATEWAY);
+        }
+    };
+    let ctx = util::request_context(&ip, &headers);
+    let mut response = match state
+        .accounts
+        .federated_sign_in(provider.key, &profile, &ctx)
+        .await
+    {
+        Ok(FederatedOutcome::SignedIn(user)) => {
+            let method = provider.key.to_uppercase();
+            start_session(&state, &headers, &ip, user, &method, "fed", ret.as_deref()).await
+        }
+        Ok(FederatedOutcome::ConfirmLink { challenge }) => {
+            let action = format!("/login/{}/confirm", provider.key);
+            form_page(&state, &headers, StatusCode::OK, |csrf| {
+                html::code_form(csrf, &action, &challenge, ret.as_deref(), None, None)
             })
         }
-        Err(_) => html_response(
+        Ok(FederatedOutcome::Refused(_)) => provider_failed(provider.name, StatusCode::FORBIDDEN),
+        Err(e) => {
+            tracing::error!("{} sign-in failed: {e}", provider.name);
+            problem("/login")
+        }
+    };
+    // one use
+    response.headers_mut().append(
+        SET_COOKIE,
+        clear_cookie(&state, federation_cookie_name(&state)),
+    );
+    response
+}
+
+pub async fn provider_confirm(
+    State(state): State<AppState>,
+    Extension(ip): Extension<ClientIp>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    Form(f): Form<CodeForm>,
+) -> Response {
+    let Some(provider) = provider_of(&state, &key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let ret = f.r#return.as_deref().and_then(safe_return);
+    let action = format!("/login/{}/confirm", provider.key);
+    let again = |status, message| {
+        form_page(&state, &headers, status, |csrf| {
+            html::code_form(
+                csrf,
+                &action,
+                &f.challenge,
+                ret.as_deref(),
+                Some(("error", message)),
+                None,
+            )
+        })
+    };
+    if !csrf_ok(&headers, &f.csrf, &state.platform.config) {
+        return again(StatusCode::FORBIDDEN, BAD_CSRF);
+    }
+    let ctx = util::request_context(&ip, &headers);
+    match state
+        .accounts
+        .confirm_link(&f.challenge, &f.code, &ctx)
+        .await
+    {
+        Ok(user) => {
+            let method = provider.key.to_uppercase();
+            start_session(
+                &state,
+                &headers,
+                &ip,
+                user,
+                &method,
+                "fed otp",
+                ret.as_deref(),
+            )
+            .await
+        }
+        Err(AccountError::InvalidCode) => again(
             StatusCode::BAD_REQUEST,
-            simple(
-                "This link did not work",
-                "error",
-                "The link is invalid or has expired, or the password was not the one chosen at registration. If you do not remember it, choose a new one.",
-                Some(("/forgot-password", "Reset my password")),
-            ),
-            None,
+            "That code is wrong or has expired. After five wrong tries, start again from the sign-in page.",
         ),
+        Err(e) => {
+            tracing::error!("linking failed: {e}");
+            problem("/login")
+        }
     }
 }
 
@@ -515,6 +808,11 @@ pub async fn forgot_submit(
             )
         }
     }
+}
+
+#[derive(Deserialize)]
+pub struct TokenQuery {
+    token: Option<String>,
 }
 
 fn reset_form(csrf: &str, token: &str, message: Option<&str>) -> String {

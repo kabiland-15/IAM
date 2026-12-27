@@ -114,11 +114,18 @@ async fn an_invitation_cannot_be_completed_through_the_registration_verification
         )
         .await
         .unwrap();
-    let token = token_in(&env.latest_mail(&email).await);
-    assert!(matches!(
-        env.accounts.verify_email(&token, PW, &env.ctx()).await,
-        Err(AccountError::InvalidToken)
-    ));
+    env.deliver().await;
+    let mails = env.mailer.count_to(&email);
+    env.accounts
+        .restart_verification(env.user(&email).await.id, &env.ctx())
+        .await
+        .unwrap();
+    env.deliver().await;
+    assert_eq!(
+        env.mailer.count_to(&email),
+        mails,
+        "no code for an invitation"
+    );
     assert_eq!(env.user(&email).await.status, "PENDING_VERIFICATION");
 }
 
@@ -202,9 +209,9 @@ async fn registering_an_invited_address_does_not_hijack_the_invitation() {
     );
     assert_eq!(env.mailer.count_to(&email), mails, "and nothing is mailed");
     assert_eq!(env.count("SELECT COUNT(*) FROM iam_authentication_events WHERE JSON_EXTRACT(details,'$.path') = 'suppressed'", &[]).await, 1);
-    // "resend verification" does not reach an invited account either
+    // asking for a confirmation code does not reach an invited account either
     env.accounts
-        .resend_verification(&email, &env.ctx())
+        .restart_verification(env.user(&email).await.id, &env.ctx())
         .await
         .unwrap();
     env.deliver().await;

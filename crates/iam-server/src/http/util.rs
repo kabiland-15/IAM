@@ -191,8 +191,10 @@ pub fn json(status: StatusCode, value: serde_json::Value) -> Response {
 /// Where a sign-in may send the browser afterwards: a path on THIS service, the authorize endpoint or the account page. Anything else
 /// (another site, a scheme-relative `//host`, a backslash trick) is ignored: this is the open-redirect check for the sign-in page.
 pub fn safe_return(r: &str) -> Option<String> {
-    let ok_start =
-        r.starts_with("/oauth2/authorize?") || r == "/account" || r.starts_with("/account/");
+    let ok_start = r.starts_with("/oauth2/authorize?")
+        || r == "/account"
+        || r == "/admin"
+        || r.starts_with("/account/");
     (ok_start
         && r.len() <= 2000
         && !r.starts_with("//")

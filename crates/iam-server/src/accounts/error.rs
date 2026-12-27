@@ -12,6 +12,9 @@ pub enum AccountError {
     /// A one-time link is unknown, expired, already used, superseded, or presented with the wrong password.
     #[error("The link is invalid or has expired.")]
     InvalidToken,
+    /// A mailed six-digit code is wrong, expired, used, or guessed at too often.
+    #[error("That code is wrong or has expired.")]
+    InvalidCode,
     /// Wrong current password, or an account that cannot authenticate at all.
     #[error("Invalid credentials.")]
     InvalidCredentials,

@@ -23,14 +23,16 @@ people.** A later application gets its own database, its own account, and is reg
 8. **Register chess.** `IAM_...env /opt/iam/iam-server setup-chess --chess-origin https://chess.example.com`. It prints the `CHESS_*` settings and the back-end secret **once**.
 9. **Chess.** Put those settings in `/etc/chess/chess.env` (`CHESS_AUTH=iam`, `CHESS_PUBLIC_FACING=true`, `CHESS_IAM_ISSUER=https://login.example.com`, ...), `chess-server migrate`, start it.
 10. **nginx.** `deploy/nginx.conf` for the IAM plus chess's own; `nginx -t`. The `/api/iam/` path is allowed from this machine only.
-11. **People.** `iam-server user create ...` / registration pages, then `iam-server access grant --user ... --app chess`.
+11. **People.** `iam-server user create ...` / registration pages (a six-digit code by mail). Everyone who signs in may use every application, unless you restrict one (`iam-server app access --app K --restricted`, then `access grant`). Anyone can register.
+    For **Continue with Google** set `IAM_GOOGLE_CLIENT_ID` / `IAM_GOOGLE_CLIENT_SECRET` (redirect URI `https://login.example.com/login/google/callback`).
+    **Administrators.** Put your own address in `/etc/iam/admin-users.json` (from `deploy/admin-users.example.json`, `chmod 640`, owner `root:iam`), register that address like anyone else, then open `https://login.example.com/admin`.
 12. **Backups.** `deploy/backup.sh` for `iam`, chess's for `chess`. Back up the IAM database **and** keep `IAM_KEK` somewhere else.
 
 ## Adding the next application
 
-Give it its own database and account. Then on the IAM: `app register --key inventory --name Inventory`, `app scope`, `client register` (a public
+Give it its own database and account. Then on the IAM, either use **Add an application** on `/admin`, or: `app register --key inventory --name Inventory`, `app scope`, `client register` (a public
 browser client with its exact redirect URIs, and a confidential back-end client with `--scope iam.token.introspect --scope iam.authz.read` if it wants the
-live calls), `access grant`. In the application: depend on `iam-client` (or implement [docs/CONTRACT.md](CONTRACT.md)), set the issuer and audience.
+live calls). In the application: depend on `iam-client` (or implement [docs/CONTRACT.md](CONTRACT.md)), set the issuer and audience.
 
 ## Scaling later
 

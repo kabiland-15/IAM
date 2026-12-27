@@ -2,6 +2,7 @@
 //!
 //! Everything a browser sees is under the IAM's own address. The router is built from [`AppState`]; `main` adds the access log.
 
+pub mod admin;
 pub mod api;
 pub mod html;
 pub mod pages;
@@ -99,6 +100,10 @@ pub fn router(state: AppState) -> Router {
             "/verify-email",
             get(pages::verify_page).post(pages::verify_submit),
         )
+        .route("/verify-email/resend", post(pages::resend_submit))
+        .route("/login/{provider}", get(pages::provider_start))
+        .route("/login/{provider}/callback", get(pages::provider_callback))
+        .route("/login/{provider}/confirm", post(pages::provider_confirm))
         .route(
             "/forgot-password",
             get(pages::forgot_page).post(pages::forgot_submit),
@@ -117,6 +122,12 @@ pub fn router(state: AppState) -> Router {
             post(pages::sign_out_everywhere),
         )
         .route("/logout", post(pages::logout))
+        .route("/admin", get(admin::home))
+        .route("/admin/apps", post(admin::add_app))
+        .route("/admin/apps/access", post(admin::set_mode))
+        .route("/admin/apps/redirects", post(admin::set_redirects))
+        .route("/admin/users", post(admin::find_user))
+        .route("/admin/users/access", post(admin::set_access))
         .route("/oauth2/authorize", get(protocol::authorize))
         .route("/oauth2/token", post(protocol::token))
         .route("/oauth2/revoke", post(protocol::revoke))

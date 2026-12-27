@@ -26,17 +26,32 @@ impl EmailTemplates {
     pub fn verification(
         &self,
         given_name: Option<&str>,
-        token: &str,
+        code: &str,
         ttl: Duration,
     ) -> EmailContent {
         EmailContent {
-            subject: "Confirm your e-mail address".into(),
+            subject: "Your confirmation code".into(),
             text: format!(
-                "{}Please confirm your e-mail address to activate your account:\n\n{}/verify-email?token={}\n\nThe link is valid for {}. You will be asked for the password you chose when registering.\nIf you did not create this account, ignore this message.\n",
+                "{}Your confirmation code is: {code}\n\nType it on the page where you registered. It is valid for {}.\nIf you did not create this account, ignore this message, and do not give the code to anyone.\n",
                 greeting(given_name),
-                self.base,
-                token,
-                hours(ttl)
+                minutes(ttl)
+            ),
+        }
+    }
+
+    pub fn link_account(
+        &self,
+        given_name: Option<&str>,
+        provider: &str,
+        code: &str,
+        ttl: Duration,
+    ) -> EmailContent {
+        EmailContent {
+            subject: "Your confirmation code".into(),
+            text: format!(
+                "{}Someone is signing in with {provider} to your account. If it is you, your code is: {code}\n\nIt is valid for {}. If it is not you, ignore this message and do not give the code to anyone.\n",
+                greeting(given_name),
+                minutes(ttl)
             ),
         }
     }
@@ -121,12 +136,14 @@ mod tests {
     fn mailed_links_come_from_configuration_only() {
         let t = EmailTemplates::new("https://iam.example.com/");
         let token = "T".repeat(43);
+        let mail = t
+            .verification(Some("Ada"), "004211", Duration::minutes(10))
+            .text;
         assert!(
-            t.verification(Some("Ada"), &token, Duration::hours(24))
-                .text
-                .contains(&format!(
-                    "https://iam.example.com/verify-email?token={token}"
-                ))
+            mail.contains("code is: 004211")
+                && mail.contains("10 minutes")
+                && !mail.contains("http"),
+            "{mail}"
         );
         assert!(
             t.password_reset(Some("Ada"), &token, Duration::minutes(30))
@@ -172,12 +189,12 @@ mod tests {
     fn lifetimes_are_spelled_out_in_the_unit_the_reader_expects() {
         let t = EmailTemplates::new("https://x.example");
         assert!(
-            t.verification(None, "t", Duration::hours(24))
+            t.invitation(None, "t", Duration::hours(24))
                 .text
                 .contains("24 hours")
         );
         assert!(
-            t.verification(None, "t", Duration::minutes(10))
+            t.invitation(None, "t", Duration::minutes(10))
                 .text
                 .contains("1 hour")
         );
